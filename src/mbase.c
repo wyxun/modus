@@ -255,97 +255,101 @@ int mbase_MessagePend(modus_base_t *ptBase, message_t *ptMsg)
     return wRet;
 }
 
-/**
- * Function: mbase_MessagePostToRing
- * ---------------------------------
- * This function posts a message to a ring buffer of a base object with a specific ID. It traverses a list 
- * of base objects, finds the one with the given ID, and updates its ring buffer with the message. If no base 
- * object with the given ID is found, it returns an error code.
- *
- * Parameters: 
- * wId: The ID of the base object to post the message to.
- * pchMsgBuffer: A pointer to the message buffer containing the message to post.
- * hwLength: The length of the message.
- *
- * Returns: 
- * A status code indicating the result of the function. MODUS_SUCCESS if the function succeeds, 
- * MODUS_EINVAL if any input parameter is invalid, or MODUS_ENODEV if no base object with the given ID is found.
- */
-int mbase_MessagePostToRing(uint32_t wId, uint8_t *pchMsgBuffer, uint16_t hwLength)
+/** @brief Validate message storage before touching its indices. */
+static int mbase_MessageRingCheck(const object_ring_buffer_t *ptRing)
 {
-    // Check for valid input
-    if (wId == 0 || NULL == pchMsgBuffer || hwLength == 0) {
-        return MODUS_EINVAL;
+    if ((ptRing->buffer == NULL) || (ptRing->hwBufferSize < 4U)) {
+        return MODUS_ENXIO;
     }
-
-    int wRet = MODUS_SUCCESS;
-    mlist_item_t *ptListItemDes = tListObject.tListEnd.ptPrevious;
-    modus_base_t *ptBaseDes;
-
-    // Find the list item with the given ID
-    for (; ptListItemDes != &tListObject.tListEnd; ptListItemDes = ptListItemDes->ptPrevious) {
-        if(ptListItemDes->wItemValue == wId)
-            break;
+    if ((ptRing->hwReadIndex >= ptRing->hwBufferSize)
+        || (ptRing->hwWriteIndex >= ptRing->hwBufferSize)) {
+        return MODUS_EIO;
     }
-
-    // If the item was found, update its message and length, and set a transition event
-    if(ptListItemDes != &tListObject.tListEnd)
-    {
-        ptBaseDes = ptListItemDes->pvOwner;
-        MODUS_ASSERT(NULL != ptBaseDes);
-        object_ring_buffer_t *pRing = &ptBaseDes->tRingBuffer;
-        if (pRing->buffer && pRing->hwBufferSize > 0) {
-            for (uint16_t i = 0; i < hwLength; ++i) {
-                pRing->buffer[pRing->hwWriteIndex] = pchMsgBuffer[i];
-                pRing->hwWriteIndex = (pRing->hwWriteIndex + 1) % pRing->hwBufferSize;
-                // If the write index catches up to the read index, increment the read index
-                if (pRing->hwWriteIndex == pRing->hwReadIndex) {
-                    pRing->hwReadIndex = (pRing->hwReadIndex + 1) % pRing->hwBufferSize;
-                }
-            }
-        }
-        ptBaseDes->wEvent |= Modus_Event_Transition;
-    }
-    else
-    {
-        // If the item was not found, return an error
-        wRet = MODUS_ENODEV;
-    }
-
-    return wRet;
+    return MODUS_SUCCESS;
 }
 
-/**
- * Function: mbase_MessagePendFromRing
- * -----------------------------------
- * This function retrieves messages from a ring buffer of a base object. It reads messages from the ring 
- * buffer until it reaches the maximum size specified or until there are no more messages to read.
- *
- * Parameters: 
- * ptBase: A pointer to the modus_base_t structure containing the ring buffer.
- * pchMsgBuffer: A pointer to the buffer to copy the messages to.
- * hwMaxSize: The maximum size of the buffer.
- *
- * Returns: 
- * The number of bytes read from the ring buffer, or an error code if the input parameters are invalid.
- */
-int mbase_MessagePendFromRing(modus_base_t *ptBase, uint8_t *pchMsgBuffer, uint16_t hwMaxSize)
+/** @copydoc mbase_MessagePostToRing */
+int mbase_MessagePostToRing(uint32_t wId, uint8_t *pchMsgBuffer,
+                          uint16_t hwLength)
 {
-    // Check for null pointer
-    if (NULL == ptBase || NULL == pchMsgBuffer || hwMaxSize == 0) {
+    mlist_item_t *ptItem = tListObject.tListEnd.ptPrevious;
+    modus_base_t *ptBase = NULL;
+    object_ring_buffer_t *ptRing = NULL;
+    uint32_t wUsed = 0U;
+    uint32_t wRequired = (uint32_t)hwLength + 2U;
+    uint16_t hwCursor = 0U;
+    int nResult = MODUS_SUCCESS;
+    if ((wId == 0U) || (pchMsgBuffer == NULL) || (hwLength == 0U)) {
         return MODUS_EINVAL;
     }
-
-    int wRet = 0;
-    object_ring_buffer_t *ptRing = &ptBase->tRingBuffer;
-
-    uint16_t hwLength = 0;
-    while (ptRing->hwReadIndex != ptRing->hwWriteIndex && hwLength < hwMaxSize) {
-        pchMsgBuffer[hwLength++] = ptRing->buffer[ptRing->hwReadIndex];
-        ptRing->hwReadIndex = (ptRing->hwReadIndex + 1) % ptRing->hwBufferSize;
+    for (; ptItem != &tListObject.tListEnd; ptItem = ptItem->ptPrevious) {
+        if (ptItem->wItemValue == wId) { break; }
     }
-    wRet = hwLength; // Return the number of bytes read, 0 if no data
-    return wRet;
+    if (ptItem == &tListObject.tListEnd) { return MODUS_ENODEV; }
+    ptBase = ptItem->pvOwner;
+    if (ptBase == NULL) { return MODUS_EIO; }
+    ptRing = &ptBase->tRingBuffer;
+    nResult = mbase_MessageRingCheck(ptRing);
+    if (nResult != MODUS_SUCCESS) { return nResult; }
+    if (wRequired >= ptRing->hwBufferSize) { return MODUS_EMAX; }
+    wUsed = ((uint32_t)ptRing->hwWriteIndex + ptRing->hwBufferSize
+             - ptRing->hwReadIndex) % ptRing->hwBufferSize;
+    if (wRequired > ((uint32_t)ptRing->hwBufferSize - 1U - wUsed)) {
+        return MODUS_EAGAIN;
+    }
+    hwCursor = ptRing->hwWriteIndex;
+    for (uint32_t i = 0U; i < wRequired; ++i) {
+        uint8_t chByte = 0U;
+        if (i == 0U) { chByte = (uint8_t)(hwLength & 0xFFU); }
+        else if (i == 1U) { chByte = (uint8_t)(hwLength >> 8); }
+        else { chByte = pchMsgBuffer[i - 2U]; }
+        ptRing->buffer[hwCursor] = chByte;
+        hwCursor = (uint16_t)(((uint32_t)hwCursor + 1U)
+                             % ptRing->hwBufferSize);
+    }
+    /* Publish only after both length and payload have been copied. */
+    ptRing->hwWriteIndex = hwCursor;
+    ptBase->wEvent |= Modus_Event_Transition;
+    return MODUS_SUCCESS;
+}
+
+/** @copydoc mbase_MessagePendFromRing */
+int mbase_MessagePendFromRing(modus_base_t *ptBase, uint8_t *pchMsgBuffer,
+                            uint16_t hwMaxSize)
+{
+    object_ring_buffer_t *ptRing = NULL;
+    uint32_t wUsed = 0U;
+    uint16_t hwLength = 0U;
+    uint16_t hwCursor = 0U;
+    int nResult = MODUS_SUCCESS;
+    if ((ptBase == NULL) || (pchMsgBuffer == NULL) || (hwMaxSize == 0U)) {
+        return MODUS_EINVAL;
+    }
+    ptRing = &ptBase->tRingBuffer;
+    nResult = mbase_MessageRingCheck(ptRing);
+    if (nResult != MODUS_SUCCESS) { return nResult; }
+    wUsed = ((uint32_t)ptRing->hwWriteIndex + ptRing->hwBufferSize
+             - ptRing->hwReadIndex) % ptRing->hwBufferSize;
+    if (wUsed == 0U) { return 0; }
+    if (wUsed < 2U) { return MODUS_EIO; }
+    hwCursor = ptRing->hwReadIndex;
+    hwLength = ptRing->buffer[hwCursor];
+    hwCursor = (uint16_t)(((uint32_t)hwCursor + 1U)
+                         % ptRing->hwBufferSize);
+    hwLength |= (uint16_t)((uint16_t)ptRing->buffer[hwCursor] << 8);
+    hwCursor = (uint16_t)(((uint32_t)hwCursor + 1U)
+                         % ptRing->hwBufferSize);
+    if ((hwLength == 0U) || (((uint32_t)hwLength + 2U) > wUsed)) {
+        return MODUS_EIO;
+    }
+    if (hwLength > hwMaxSize) { return MODUS_EMAX; }
+    for (uint16_t i = 0U; i < hwLength; ++i) {
+        pchMsgBuffer[i] = ptRing->buffer[hwCursor];
+        hwCursor = (uint16_t)(((uint32_t)hwCursor + 1U)
+                             % ptRing->hwBufferSize);
+    }
+    ptRing->hwReadIndex = hwCursor;
+    return (int)hwLength;
 }
 
 /**
