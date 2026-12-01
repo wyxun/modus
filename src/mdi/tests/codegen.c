@@ -92,10 +92,13 @@ mdi_status_t raw_sample(MDI_Sample_Frame(phase_current_completed) *ptFrame)
 {
     if (ptFrame == NULL) { return MDI_INVALID; }
     if ((ADC1->ISR & ADC_ISR_JEOS) == 0U) { return MDI_BUSY; }
-    ptFrame->u = ADC1->JDR1 & 0x0FFFU;
-    ptFrame->v = ADC2->JDR2 & 0x0FFFU;
-    ptFrame->w = ADC2->JDR1 & 0x0FFFU;
+    /* The injected channels publish right-aligned 4x sums. */
+    ptFrame->u = ADC1->JDR1 & 0x3FFFU;
+    ptFrame->v = ADC2->JDR2 & 0x3FFFU;
+    ptFrame->w = ADC2->JDR1 & 0x3FFFU;
     ADC1->ISR = ADC_ISR_JEOS;
+    ADC2->ISR = ADC_ISR_JEOS;
+    g_bG431JeosConsumed = true;
     return MDI_OK;
 }
 
