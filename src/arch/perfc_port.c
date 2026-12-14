@@ -126,14 +126,19 @@ void perfc_port_clear_system_timer_ovf_pending(void)
 {
 }
 
+/* The free-running cycle CSR does not own the board SysTick. */
 void perfc_port_stop_system_timer_counting(void)
 {
+#if !defined(MODUS_PERFC_USE_MCYCLE)
     perfc_SysTick->CTLR = 0;
+#endif
 }
 
 void perfc_port_clear_system_timer_counter(void)
 {
+#if !defined(MODUS_PERFC_USE_MCYCLE)
     perfc_SysTick->CNT = 0;
+#endif
 }
 
 __attribute__((noinline)) uintptr_t __perfc_port_get_sp(void)
@@ -209,7 +214,8 @@ bool perfc_port_is_system_timer_ovf_pending(void)
 
 int64_t perfc_port_get_system_timer_top(void)
 {
-    return (int64_t)(SysTick->LOAD + 1U);
+    /* perf_counter adds one to the inclusive reload value. */
+    return (int64_t)SysTick->LOAD;
 }
 
 int64_t perfc_port_get_system_timer_elapsed(void)
