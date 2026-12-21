@@ -104,36 +104,28 @@ if(mbase_MessagePend(ptThis->ptBase, MODUS_MSG_GET_HANDLE(TemplateBufferGet)) > 
 
 ![img](mbase.assets/event-17200177187851.png)
 
-#### post
+对象注册完成后才允许并发投递，运行期间注册表保持不变。`mbase_EventPost` 支持前台和 ISR，重复置同一位会合并。`mbase_EventPend` 一次取走并清除所有位，并发到达的位由本次或下一次读取取得。Shell 列表只读取快照。不要直接修改 `wEvent`。
 
-```c
-int mbase_EventPost(uint32_t wId, uint32_t wEvent)
-{
-    // 根据id遍历对象链表
-    
-    // 找到对象节点
-    
-    // 将事件值写入到改对象节点的wEvent变量
-}
-```
+编译器支持无锁 32 位操作时，投递使用原子按位或，取走使用原子交换。否则在单核目标上用已有 perfc 端口保存、屏蔽并恢复中断。该路径仅覆盖受端口屏蔽的中断。
 
-#### pend
+### RingBuffer 消息
 
-```C
-uint32_t mbase_EventPend(modus_base_t *ptBase)
-{
-    // 读取自身的wEvent是否有值
-    
-    // 获取事件后清空wEvent
-}
+链表和 Ring 收发只允许在同一串行前台上下文中调用，禁止 ISR 访问、重入或并发任务访问。事件位保护不覆盖消息数据。连续投递可合并为一次通知，建议每轮 Run 主动尝试接收一条，不依赖每条消息都有独立事件。
 
-// 对事件值做响应处理
-wEvent = mbase_EventPend(ptThis->ptBase);
-if(wEvent & Event_SyncButtonPushed)
-{}
-if(wEvent & Event_SyncMissed)
-{}
-```
+Ring 保留 v0.6.1.5 的完整消息格式。每条消息存储两字节小端长度和非空载荷。N 字节的 Ring 保留一个空槽，单条载荷上限为 N−3。收发缓冲区不得与 Ring 存储重叠。
+
+| 情况 | 发送 | 接收 |
+| --- | --- | --- |
+| 成功 | `MODUS_SUCCESS`，入队后设置 `Modus_Event_Transition` | 取走一条消息，返回载荷字节数。空队列返回 0 |
+| ID 为 0、参数指针为空或长度为 0 | `MODUS_EINVAL` | `MODUS_EINVAL`（接收不使用 ID） |
+| 未找到对象 | `MODUS_ENODEV` | 不适用 |
+| 未绑定存储或容量小于 4 | `MODUS_ENXIO` | `MODUS_ENXIO` |
+| 读写索引越界 | `MODUS_EIO` | `MODUS_EIO` |
+| 记录异常 | 节点无所属对象返回 `MODUS_EIO`，不扫描已有消息 | 队首长度头不完整、声明长度为 0 或载荷不足返回 `MODUS_EIO` |
+| 容量上限 | 单条载荷超过 N−3 返回 `MODUS_EMAX` | 目标容量不足返回 `MODUS_EMAX`，可换大缓冲区重试 |
+| 剩余空间不足 | `MODUS_EAGAIN`，不覆盖旧消息 | 不适用 |
+
+所有失败路径保留队列、游标、接收缓冲区及已有事件。损坏的队首不会自动跳过或清空，调用方须处理恢复。普通字节流使用独立的 `mringbuf` 工具。
 
 ### coroutine
 

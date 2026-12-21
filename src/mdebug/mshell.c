@@ -99,10 +99,13 @@ static void cmd_list(const char *args)
          ptItem = ptItem->ptPrevious) {
         modus_base_t *ptBase = (modus_base_t *)ptItem->pvOwner;
         if (ptBase == NULL) continue;
+        const uint32_t wEvent = __atomic_always_lock_free(sizeof(uint32_t), 0)
+            ? __atomic_load_n(&ptBase->wEvent, __ATOMIC_RELAXED)
+            : ptBase->wEvent;
         util_debug_Printf(
             "  id=0x%x  event=0x%x\r\n",
             (unsigned)ptBase->wId,
-            (unsigned)ptBase->wEvent
+            (unsigned)wEvent
         );
     }
 }

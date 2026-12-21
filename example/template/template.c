@@ -101,16 +101,18 @@ int template_Run(uintptr_t wObjectAddr)
     }
 
     if (perfc_is_time_out_ms(3000)) {
-        mbase_MessagePostToRing(EXAMPLE,
-                                (uint8_t *)chTemplateBufferTest,
-                                sizeof(chTemplateBufferTest));
+        wRet = mbase_MessagePostToRing(EXAMPLE, chTemplateBufferTest,
+            sizeof(chTemplateBufferTest));
+        if (wRet != MODUS_SUCCESS) {
+            return wRet;
+        }
     }
 
     share_mem_t *ptShareMem = mbase_ShareMemRead(EXAMPLE);
     if (ptShareMem != NULL) {
         const example_share_mem_t *ptGetExampleShareData =
             (example_share_mem_t *)ptShareMem->pchBuffer;
-        if (ptGetExampleShareData->value2 != 5) {
+        if (ptGetExampleShareData->value2 != sizeof(chTemplateBufferTest)) {
             //MLOG(E, "Error: Shared memory values are not as expected.");
         } else {
             MLOG(I, "Shared memory values are correct.");
@@ -159,14 +161,8 @@ int template_Init(uintptr_t wObjectAddr, uintptr_t wObjectCfgAddr)
     }
 
     s_tTemplateBaseCfg.wParent = wObjectAddr;
-    if (ptCfg->pchRingBuffer != NULL && ptCfg->hwRingSize != 0) {
-        perfc_with(ptThis->ptBase) {
-            _->tRingBuffer.buffer      = ptCfg->pchRingBuffer;
-            _->tRingBuffer.hwBufferSize = ptCfg->hwRingSize;
-            _->tRingBuffer.hwWriteIndex = 0;
-            _->tRingBuffer.hwReadIndex  = 0;
-        };
-    }
+    s_tTemplateBaseCfg.pchRingBuffer = ptCfg->pchRingBuffer;
+    s_tTemplateBaseCfg.hwRingSize = ptCfg->hwRingSize;
 
     return mbase_Init(ptThis->ptBase, &s_tTemplateBaseCfg);
 }

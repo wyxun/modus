@@ -22,7 +22,7 @@ const struct {
     uint8_t chInterface;
     uint8_t chMajor;
     uint8_t chMinor;
-} MODUSVersion = { 0U, 6U, 1U, 3U };
+} MODUSVersion = MODUS_VERSION;
 
 mlist_t *mbase_GetBaseList(void)
 {

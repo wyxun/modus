@@ -11,7 +11,7 @@
 | 弃用组件 / API | 状态 | 拟退役版本 | 替代方案 | 演进核心理由 |
 | :--- | :--- | :--- | :--- | :--- |
 | **`mcoroutine`** | 虚化存根 (Stub) | `v0.5.0` | **MTimer + FSM 轮询状态机** | MCU 上过重的协程组件（动态栈或复杂的控制块检索）极易造成死机且调度低效。MTimer 配合 perf_counter 轮询机制完全能够以零额外内存开销实现全部业务需求，符合 KISS 原则。 |
-| **`mbase_MessagePost`<br>`mbase_MessagePend`** | 标记废弃 (Deprecated) | `v0.5.0` | **RingBuffer 消息传递** | 链表消息（MessageList）在 MCU 并发中断或多任务环境下极易发生节点锁死与重入 BUG。使用被动 RingBuffer 作为通信管道能做到绝对无锁、极低开销与极高抗丢包率。 |
+| **`mbase_MessagePost`<br>`mbase_MessagePend`** | 标记废弃 (Deprecated) | `v0.5.0` | **RingBuffer 消息传递** | 链表消息（MessageList）在 MCU 并发中断或多任务环境下极易发生节点锁死与重入 BUG。RingBuffer 用于同一前台上下文，满时拒绝新消息并保留已入队的完整消息。 |
 | **`mbase_ShareMemRead`<br>`share_mem_t`** | 标记废弃 (Deprecated) | `v0.5.0` | **全局/静态结构体指针 (DI 依赖注入)** | 查表式弱类型“共享内存”API 存在运行期哈希/ID检索损耗，且没有编译期类型安全保障。直接通过静态/全局强类型结构体并在初始化时将指针注入目标 Class，是最高效、直观且类型安全的最佳共享方案。 |
 
 ---
@@ -40,12 +40,17 @@ if (mbase_MessagePend(this.ptBase, &tRxMsg) == MODUS_SUCCESS) {
 **新版黄金样板 (推荐)：**
 利用 `mbase_Init` 内部的静默全自动绑定 RingBuffer，接收方不需要关心底层的 Ring 状态，直接使用非阻塞 API 检索：
 ```c
-// 发送方：通过底层的物理/虚接口直接将数据推入目标 Class 的 RingBuffer 中
-mringbuf_write(&ptTargetBase->tRingBuffer, pchData, hwLen);
+// 两端在同一前台上下文中运行，禁止并发改写读游标。
+int wRet = mbase_MessagePostToRing(TARGET_CLASS_ID, pchData, hwLen);
+if (wRet != MODUS_SUCCESS) {
+    return wRet;
+}
 
-// 接收方 (Poll)：直接且高效地从自身的 RingBuffer 中取出数据，无锁非阻塞
 uint8_t chRxBuf[32];
 int nLen = mbase_MessagePendFromRing(ptThis->ptBase, chRxBuf, sizeof(chRxBuf));
+if (nLen < 0) {
+    return nLen;
+}
 if (nLen > 0) {
     // 成功获取数据，进行非阻塞业务处理
 }

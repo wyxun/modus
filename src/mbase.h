@@ -50,7 +50,7 @@ typedef struct {
 
 typedef struct {
     uint32_t wId;
-    uint32_t wEvent;
+    volatile uint32_t wEvent; /* Writers must use the event operations. */
     mlist_t tListMessage;
     object_ring_buffer_t tRingBuffer;
     modus_interface_t *pFcnInterface;
@@ -60,11 +60,25 @@ typedef struct {
 } modus_base_t;
 
 // Function prototypes
+/* Both scheduler callbacks and a parent are required. Registration is
+ * one-shot (MODUS_EBUSY on reuse). Failed attempts do not publish a node. */
 int mbase_Init(modus_base_t *ptBase, modus_base_cfg_t *ptCfg);
+/* Finish registration before enabling concurrent producers. EventPost
+ * may run in an ISR. EventPend atomically takes all flags and clears them.
+ * Repeated posts of the same bit coalesce. */
 int mbase_EventPost(uint32_t wId, uint32_t wEvent);
 uint32_t mbase_EventPend(modus_base_t *ptBase);
-int mbase_MessagePost(uint32_t wId, message_item_t *ptMsgItem) __attribute__((deprecated("Use RingBuffer IPC instead")));
-int mbase_MessagePend(modus_base_t *ptBase, message_t *ptMsg) __attribute__((deprecated("Use RingBuffer IPC instead")));
+/* Queue operations (list and ring) require one serialized foreground
+ * context. Event flags do not synchronize queue contents or indices.
+ * Both post paths reject NULL payloads and zero lengths with MODUS_EINVAL.
+ * Neither queues data nor signals a transition on rejection.
+ * Keep a queued item unchanged until dequeued. Reposting returns MODUS_EBUSY.
+ * Set hwMaxSize on both ends. MODUS_E2BIG leaves the message queued and
+ * the destination unchanged. */
+int mbase_MessagePost(uint32_t wId, message_item_t *ptMsgItem)
+    __attribute__((deprecated("Use RingBuffer IPC instead")));
+int mbase_MessagePend(modus_base_t *ptBase, message_t *ptMsg)
+    __attribute__((deprecated("Use RingBuffer IPC instead")));
 /**
  * @brief Queue one complete message; existing messages are never overwritten.
  * @param wId Destination object ID.
@@ -72,12 +86,12 @@ int mbase_MessagePend(modus_base_t *ptBase, message_t *ptMsg) __attribute__((dep
  * @param hwLength Nonzero payload length, excluding the internal 2-byte header.
  * @return SUCCESS if queued; EAGAIN if full; EMAX if too large; ENODEV if
  *         absent; ENXIO if storage is missing/too small; EINVAL for arguments;
- *         EIO for invalid queue indices.
+ *         EIO for invalid indices or a missing owner.
  * @note Main-loop only, non-reentrant. No ISR or concurrent task access.
  * Storage needs payload length + 3 bytes (header plus one reserved slot).
- * Success confirms enqueueing, not execution. Pointer payloads are shallow.
+ * Payload must not overlap ring storage. Errors preserve data and events.
  */
-int mbase_MessagePostToRing(uint32_t wId, uint8_t *pchMsgBuffer, 
+int mbase_MessagePostToRing(uint32_t wId, uint8_t *pchMsgBuffer,
                             uint16_t hwLength);
 /**
  * @brief Receive exactly one complete message, stripping its length header.
@@ -85,14 +99,16 @@ int mbase_MessagePostToRing(uint32_t wId, uint8_t *pchMsgBuffer,
  * @param pchMsgBuffer Destination for the payload.
  * @param hwMaxSize Destination capacity in bytes.
  * @return Payload length, 0 if empty, EMAX if destination too small, EINVAL
- *         for arguments, ENXIO for missing storage, EIO for corrupt records.
+ *         for arguments, ENXIO for missing or undersized storage,
+ *         EIO for invalid indices or a corrupt front record.
  * Errors leave the queue and destination unchanged; EIO needs caller recovery.
  * @note Main-loop only. Too-small reads retain the message for a larger read.
- * This record format is incompatible with the previous raw byte stream.
+ * Destination must not overlap ring storage. Poll even if events coalesce.
  */
-int mbase_MessagePendFromRing(modus_base_t *ptBase, uint8_t *pchMsgBuffer, 
+int mbase_MessagePendFromRing(modus_base_t *ptBase, uint8_t *pchMsgBuffer,
                               uint16_t hwMaxSize);
-share_mem_t* mbase_ShareMemRead(uint32_t wId) __attribute__((deprecated("Use strong-typed DI pointer instead")));
+share_mem_t* mbase_ShareMemRead(uint32_t wId)
+    __attribute__((deprecated("Use strong-typed DI pointer instead")));
 mlist_t* mbase_GetBaseList(void);
 void mbase_DebugListBase(void);
 

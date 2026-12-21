@@ -2,6 +2,7 @@
 #include "utilities/mlist.h"
 #include "mdebug/util_debug.h"
 #include "mbase.h"
+#include "arch/perfc_port.h"
 #include <string.h>
 
 #ifdef LINUX_POSIX
@@ -9,396 +10,366 @@
 #include <assert.h>
 #endif
 
-static mlist_t tListObject = MLIST_STATIC_INIT(tListObject);
+static mlist_t s_tListObject = MLIST_STATIC_INIT(s_tListObject);
 
 int mbase_ShareMemInit(modus_base_t *ptBase, share_mem_t *ptShareMem);
 
 /**
- * Function: mbase_Init
- * ----------------------------
- * This function initializes a modus_base_t structure. It sets the structure's ID and event, 
- * initializes its list item, and inserts the item into a list. If the parent of the configuration 
- * structure is not zero, it sets the parent of the base structure; otherwise, it returns MODUS_EAGAIN.
- *
- * Parameters: 
- * ptBase: A pointer to the modus_base_t structure to initialize.
- * ptCfg: A pointer to the configuration structure for the base structure.
- *
- * Returns: 
- * A status code indicating the result of the function. MODUS_SUCCESS if the function succeeds, 
- * MODUS_EINVAL if the parent of the configuration structure is zero.
+ * @brief Publish a fully initialized object to both scheduler paths.
+ * @param ptBase Caller-owned storage, possibly uninitialized.
+ * @param ptCfg Configuration whose callback table outlives registration.
+ * @return EAGAIN for a missing parent, EBUSY for repeated registration,
+ * EINVAL for invalid dependencies, or MODUS_SUCCESS.
  */
 int mbase_Init(modus_base_t *ptBase, modus_base_cfg_t *ptCfg)
 {
-    int wRet = MODUS_SUCCESS;
-
-    // Check for null pointers
-    if (NULL == ptBase || NULL == ptCfg) {
+    if (ptBase == NULL || ptCfg == NULL) {
+        return MODUS_EINVAL;
+    }
+    if (ptCfg->wParent == 0U) {
+        return MODUS_EAGAIN;
+    }
+    if (ptCfg->FcnInterface.Run == NULL || ptCfg->FcnInterface.Clock == NULL) {
         return MODUS_EINVAL;
     }
 
-    // Set base ID and clear event
-    ptBase->wId = ptCfg->wId;
-    ptBase->wEvent = 0;
-
-    // Automatically bind RingBuffer if provided
-    if (ptCfg->pchRingBuffer != NULL && ptCfg->hwRingSize > 0) {
-        ptBase->tRingBuffer.buffer       = ptCfg->pchRingBuffer;
-        ptBase->tRingBuffer.hwBufferSize = ptCfg->hwRingSize;
-        ptBase->tRingBuffer.hwWriteIndex = 0;
-        ptBase->tRingBuffer.hwReadIndex  = 0;
+    /* Inspect the registry, not uninitialized links in the caller's storage. */
+    const mlist_item_t *ptListEnd = &s_tListObject.tListEnd;
+    for (const mlist_item_t *ptListItem = ptListEnd->ptNext;
+         ptListItem != ptListEnd; ptListItem = ptListItem->ptNext) {
+        if (ptListItem == &ptBase->tListItem) {
+            return MODUS_EBUSY;
+        }
     }
 
-    // Initialise list item and set its value and owner
-    mlist_ItemInit(&ptBase->tListItem);
-    ptBase->tListItem.wItemValue = ptBase->wId;
-    ptBase->tListItem.pvOwner = ptBase;
-
-    // Initialise message list
-    mlist_Init(&ptBase->tListMessage);
-    // Insert item into list
-    mlist_Insert(&tListObject, &ptBase->tListItem);
-
-    // Set parent and function interface
-    if(ptCfg->wParent)
-        ptBase->wParent = ptCfg->wParent;
-    else
-        wRet = MODUS_EAGAIN;
-    ptBase->pFcnInterface = &ptCfg->FcnInterface;
-    // Initialize share memory if provided
-    if(NULL != ptCfg->ptShareMem)
-    {
-        wRet = mbase_ShareMemInit(ptBase, ptCfg->ptShareMem);
+    if (ptCfg->ptShareMem != NULL) {
+        int wRet = mbase_ShareMemInit(ptBase, ptCfg->ptShareMem);
         if (wRet != MODUS_SUCCESS) {
             return wRet;
         }
+    } else {
+        ptBase->ptShareMem = NULL;
     }
-    return wRet;
+    ptBase->wId = ptCfg->wId;
+    ptBase->wEvent = 0U;
+    ptBase->wParent = ptCfg->wParent;
+    ptBase->pFcnInterface = &ptCfg->FcnInterface;
+    ptBase->tRingBuffer = (object_ring_buffer_t){
+        .buffer = ptCfg->pchRingBuffer,
+        .hwBufferSize = ptCfg->hwRingSize,
+    };
+    mlist_Init(&ptBase->tListMessage);
+    mlist_ItemInit(&ptBase->tListItem);
+    ptBase->tListItem.wItemValue = ptBase->wId;
+    ptBase->tListItem.pvOwner = ptBase;
+    mlist_Insert(&s_tListObject, &ptBase->tListItem);
+    return MODUS_SUCCESS;
 }
 
-/**
- * Function: mbase_EventPost
- * ----------------------------
- * This function posts an event to a base object with a specific ID. It traverses a list of base objects, 
- * finds the one with the given ID, and updates its event. If no base object with the given ID is found, 
- * it returns an error code.
- *
- * Parameters: 
- * wId: The ID of the base object to post the event to.
- * wEvent: The event to post.
- *
- * Returns: 
- * A status code indicating the result of the function. MODUS_SUCCESS if the function succeeds, 
- * MODUS_ENODEV if no base object with the given ID is found.
- */
+/** @brief Merge flags after the producer has published its data.
+ * @param ptBase Registered recipient. @param wEvent Bits to set.
+ * @return None. Repeated flags coalesce until consumed. */
+static void _mbase_PostEvents(modus_base_t *ptBase, uint32_t wEvent)
+{
+    if (__atomic_always_lock_free(sizeof(ptBase->wEvent), 0)) {
+        (void)__atomic_fetch_or(&ptBase->wEvent, wEvent, __ATOMIC_RELEASE);
+        return;
+    }
+    /* A library lock could block an ISR that preempted its owner. */
+    const perfc_global_interrupt_status_t wMask =
+        perfc_port_disable_global_interrupt();
+    __atomic_signal_fence(__ATOMIC_RELEASE);
+    ptBase->wEvent |= wEvent;
+    perfc_port_resume_global_interrupt(wMask);
+}
+
+/** @brief Preserve tail-first lookup, including equal IDs.
+ * @param wId Object ID. @param pptBase Registered owner on success.
+ * @return MODUS_ENODEV for no match, MODUS_EIO for an orphaned node. */
+static int _mbase_Find(uint32_t wId, modus_base_t **pptBase)
+{
+    const mlist_item_t *ptEnd = &s_tListObject.tListEnd;
+    for (const mlist_item_t *ptItem = ptEnd->ptPrevious;
+         ptItem != ptEnd; ptItem = ptItem->ptPrevious) {
+        if (ptItem->wItemValue == wId) {
+            if (ptItem->pvOwner == NULL) {
+                return MODUS_EIO;
+            }
+            *pptBase = ptItem->pvOwner;
+            return MODUS_SUCCESS;
+        }
+    }
+    return MODUS_ENODEV;
+}
+
+/** @brief Post flags without clearing other producers' bits.
+ * @param wId Recipient ID. @param wEvent Nonzero event mask.
+ * @return MODUS_SUCCESS, MODUS_EINVAL, MODUS_ENODEV or MODUS_EIO. */
 int mbase_EventPost(uint32_t wId, uint32_t wEvent)
 {
-    // Check for valid input
-    if (wId == 0 || wEvent == 0) {
+    if (wId == 0U || wEvent == 0U) {
         return MODUS_EINVAL;
     }
 
-    int wRet = MODUS_SUCCESS;
-    mlist_item_t *ptListItemDes = tListObject.tListEnd.ptPrevious;
-    modus_base_t *ptBaseDes;
-
-    // Find the list item with the given ID
-    for (; ptListItemDes != &tListObject.tListEnd; ptListItemDes = ptListItemDes->ptPrevious) {
-        if(ptListItemDes->wItemValue == wId)
-            break;
+    modus_base_t *ptBase = NULL;
+    const int wRet = _mbase_Find(wId, &ptBase);
+    if (wRet != MODUS_SUCCESS) {
+        return wRet;
     }
-
-    // If the item was found, update its event
-    if(ptListItemDes != &tListObject.tListEnd)
-    {
-        ptBaseDes = ptListItemDes->pvOwner;
-        MODUS_ASSERT(NULL != ptBaseDes);
-
-        ptBaseDes->wEvent |= wEvent;
-    }
-    else
-    {
-        // If the item was not found, return an error
-        wRet = MODUS_ENODEV;
-    }
-    
-    return wRet;
+    _mbase_PostEvents(ptBase, wEvent);
+    return MODUS_SUCCESS;
 }
 
-/**
- * Function: mbase_EventPend
- * ----------------------------
- * This function retrieves and clears the event of a modus_base_t structure. If the event is not zero, 
- * it clears the event and returns the original event.
- *
- * Parameters: 
- * ptBase: A pointer to the modus_base_t structure to retrieve the event from.
- *
- * Returns: 
- * The original event of the modus_base_t structure, or zero if the event was zero or ptBase is NULL.
- */
+/** @brief Consume all pending flags in a single operation.
+ * @param ptBase Recipient. @return Pending mask, or zero for NULL. */
 uint32_t mbase_EventPend(modus_base_t *ptBase)
 {
-    // Check for null pointer
-    if (NULL == ptBase) {
-        return 0;
+    if (ptBase == NULL) {
+        return 0U;
     }
-
-    uint32_t wEvent = ptBase->wEvent;
-    if(0 != wEvent)
-    {
-        ptBase->wEvent = 0;
+    if (__atomic_always_lock_free(sizeof(ptBase->wEvent), 0)) {
+        return __atomic_exchange_n(&ptBase->wEvent, 0U, __ATOMIC_ACQUIRE);
     }
+    const perfc_global_interrupt_status_t wMask =
+        perfc_port_disable_global_interrupt();
+    const uint32_t wEvent = ptBase->wEvent;
+    ptBase->wEvent = 0U;
+    __atomic_signal_fence(__ATOMIC_ACQUIRE);
+    perfc_port_resume_global_interrupt(wMask);
     return wEvent;
 }
 
 /**
- * Function: mbase_MessagePost
- * ----------------------------
- * This function posts a message to a base object with a specific ID. It traverses a list of base objects, 
- * finds the one with the given ID, and updates its message and length. If no base object with the given ID 
- * is found, it returns an error code.
- *
- * Parameters: 
- * wId: The ID of the base object to post the message to.
- * ptMsgItem: A pointer to the message_item_t structure containing the message and its length.
- *
- * Returns: 
- * A status code indicating the result of the function. MODUS_SUCCESS if the function succeeds, 
- * MODUS_EINVAL if the ptMsgItem pointer is NULL, or MODUS_ENODEV if no base object with the given ID is found.
+ * @brief Queue one nonempty message without copying the payload.
+ * @param wId Recipient ID. @param ptMsgItem Sender-owned list node.
+ * @return MODUS_EINVAL for invalid data, MODUS_EBUSY for a queued node,
+ * MODUS_ENODEV for a missing recipient, or MODUS_SUCCESS.
  */
 int mbase_MessagePost(uint32_t wId, message_item_t *ptMsgItem)
 {
     // Check for valid input
-    if (wId == 0 || NULL == ptMsgItem) {
+    if (wId == 0U || ptMsgItem == NULL) {
         return MODUS_EINVAL;
     }
 
-    int wRet = MODUS_SUCCESS;
-    mlist_item_t *ptListItemDes = tListObject.tListEnd.ptPrevious;
-    modus_base_t *ptBaseDes;
-
-    // Find the list item with the given ID
-    for (; ptListItemDes != &tListObject.tListEnd; ptListItemDes = ptListItemDes->ptPrevious) {
-        if(ptListItemDes->wItemValue == wId)
-            break;
+    if (ptMsgItem->pchMessage == NULL || ptMsgItem->hwLength == 0U ||
+        ptMsgItem->hwLength > ptMsgItem->hwMaxSize) {
+        return MODUS_EINVAL;
+    }
+    if (ptMsgItem->tListItem.ptContainer != NULL) {
+        return MODUS_EBUSY;
     }
 
-    // If the item was found, update its message and length, and set a transition event
-    if(ptListItemDes != &tListObject.tListEnd)
-    {
-        ptBaseDes = ptListItemDes->pvOwner;
-        ptMsgItem->tListItem.pvOwner = ptMsgItem;
-        MODUS_ASSERT(NULL != ptBaseDes);
-        // if message length is not zero, insert message into list
-        if(ptMsgItem->hwLength > 0)
-        {
-            mlist_Insert(&ptBaseDes->tListMessage, &ptMsgItem->tListItem);
-        }
-        
-        ptBaseDes->wEvent |= Modus_Event_Transition;
+    modus_base_t *ptBase = NULL;
+    const int wRet = _mbase_Find(wId, &ptBase);
+    if (wRet != MODUS_SUCCESS) {
+        return wRet;
     }
-    else
-    {
-        // If the item was not found, return an error
-        wRet = MODUS_ENODEV;
-    }
-    
-    return wRet;
+    ptMsgItem->tListItem.pvOwner = ptMsgItem;
+    mlist_Insert(&ptBase->tListMessage, &ptMsgItem->tListItem);
+    _mbase_PostEvents(ptBase, Modus_Event_Transition);
+    return MODUS_SUCCESS;
 }
 
 /**
- * Function: mbase_MessagePend
- * ----------------------------
- * This function retrieves and removes a message from a modus_base_t structure. It copies the message and its 
- * length to the message_t structure pointed to by ptMsg. If the message is successfully retrieved, the function 
- * returns the length of the message; otherwise, it returns an error code.
- *
- * Parameters: 
- * ptBase: A pointer to the modus_base_t structure to retrieve the message from.
- * ptMsg: A pointer to the message_t structure to copy the message and its length to.
- *
- * Returns: 
- * The length of the message, or an error code if the message was not successfully retrieved.
+ * @brief Copy and dequeue only when the destination fits the payload.
+ * @param ptBase Recipient. @param ptMsg Destination with declared capacity.
+ * @return Bytes copied, MODUS_ENODEV if empty, MODUS_EINVAL for invalid
+ * storage, or MODUS_E2BIG if the caller needs a larger buffer.
  */
 int mbase_MessagePend(modus_base_t *ptBase, message_t *ptMsg)
 {
-    // Check for null pointer
-    if (ptBase == NULL) {
+    if (ptBase == NULL || ptMsg == NULL || ptMsg->pchMessage == NULL) {
         return MODUS_EINVAL;
     }
-
-    int wRet = MODUS_SUCCESS;
-    mlist_item_t *ptListItemDes = ptBase->tListMessage.tListEnd.ptPrevious;
-    message_t *ptMsgDes;
-
-    // Find the list item with the given ID
-    if(ptListItemDes != &ptBase->tListMessage.tListEnd)
-    {
-        ptMsgDes = (message_t *)ptListItemDes->pvOwner;
-        MODUS_ASSERT(NULL != ptMsgDes);
-
-        // copy message and length
-        ptMsg->hwLength = ptMsgDes->hwLength;
-        memcpy(ptMsg->pchMessage, ptMsgDes->pchMessage, ptMsgDes->hwLength);
-
-        // remove message from list
-        mlist_Remove(ptListItemDes);
-
-        wRet = ptMsg->hwLength;
+    mlist_item_t *ptListItem = ptBase->tListMessage.tListEnd.ptPrevious;
+    if (ptListItem == &ptBase->tListMessage.tListEnd) {
+        return MODUS_ENODEV;
     }
-    else
-    {
-        // If the item was not found, return an error
-        wRet = MODUS_ENODEV;
+
+    const message_item_t *ptMsgItem = ptListItem->pvOwner;
+    if (ptMsgItem == NULL || ptMsgItem->pchMessage == NULL ||
+        ptMsgItem->hwLength == 0U ||
+        ptMsgItem->hwLength > ptMsgItem->hwMaxSize) {
+        return MODUS_EINVAL;
     }
-    return wRet;
+    if (ptMsgItem->hwLength > ptMsg->hwMaxSize) {
+        return MODUS_E2BIG;
+    }
+
+    memcpy(ptMsg->pchMessage, ptMsgItem->pchMessage, ptMsgItem->hwLength);
+    ptMsg->hwLength = ptMsgItem->hwLength;
+    (void)mlist_Remove(ptListItem);
+    return ptMsg->hwLength;
 }
 
-/** @brief Validate message storage before touching its indices. */
-static int mbase_MessageRingCheck(const object_ring_buffer_t *ptRing)
+/** @brief Count unread bytes between the two cursors.
+ * @param ptRing Bound ring. @return Bytes available to read. */
+static uint16_t _mbase_RingUsed(const object_ring_buffer_t *ptRing)
 {
-    if ((ptRing->buffer == NULL) || (ptRing->hwBufferSize < 4U)) {
+    uint32_t wEnd = ptRing->hwWriteIndex;
+    if (wEnd < ptRing->hwReadIndex) {
+        wEnd += ptRing->hwBufferSize;
+    }
+    return (uint16_t)(wEnd - ptRing->hwReadIndex);
+}
+
+/** @brief Reject invalid storage before reading either cursor.
+ * @param ptRing Recipient ring. @return Status of the storage and indices. */
+static int _mbase_CheckRing(const object_ring_buffer_t *ptRing)
+{
+    if (ptRing->buffer == NULL || ptRing->hwBufferSize < 4U) {
         return MODUS_ENXIO;
     }
-    if ((ptRing->hwReadIndex >= ptRing->hwBufferSize)
-        || (ptRing->hwWriteIndex >= ptRing->hwBufferSize)) {
+    if (ptRing->hwReadIndex >= ptRing->hwBufferSize ||
+        ptRing->hwWriteIndex >= ptRing->hwBufferSize) {
         return MODUS_EIO;
     }
     return MODUS_SUCCESS;
 }
 
+/** @brief Advance at most one lap, including a split length header.
+ * @param hwIndex Current offset. @param hwCount Bytes to advance.
+ * @param hwSize Storage size. @return Wrapped offset. */
+static uint16_t _mbase_Advance(uint16_t hwIndex, uint16_t hwCount,
+                               uint16_t hwSize)
+{
+    const uint32_t wNext = (uint32_t)hwIndex + hwCount;
+    return (uint16_t)(wNext < hwSize ? wNext : wNext - hwSize);
+}
+
 /** @copydoc mbase_MessagePostToRing */
 int mbase_MessagePostToRing(uint32_t wId, uint8_t *pchMsgBuffer,
-                          uint16_t hwLength)
+                            uint16_t hwLength)
 {
-    mlist_item_t *ptItem = tListObject.tListEnd.ptPrevious;
-    modus_base_t *ptBase = NULL;
-    object_ring_buffer_t *ptRing = NULL;
-    uint32_t wUsed = 0U;
-    uint32_t wRequired = (uint32_t)hwLength + 2U;
-    uint16_t hwCursor = 0U;
-    int nResult = MODUS_SUCCESS;
-    if ((wId == 0U) || (pchMsgBuffer == NULL) || (hwLength == 0U)) {
+    if (wId == 0U || pchMsgBuffer == NULL || hwLength == 0U) {
         return MODUS_EINVAL;
     }
-    for (; ptItem != &tListObject.tListEnd; ptItem = ptItem->ptPrevious) {
-        if (ptItem->wItemValue == wId) { break; }
+    modus_base_t *ptBase = NULL;
+    int wRet = _mbase_Find(wId, &ptBase);
+    if (wRet != MODUS_SUCCESS) {
+        return wRet;
     }
-    if (ptItem == &tListObject.tListEnd) { return MODUS_ENODEV; }
-    ptBase = ptItem->pvOwner;
-    if (ptBase == NULL) { return MODUS_EIO; }
-    ptRing = &ptBase->tRingBuffer;
-    nResult = mbase_MessageRingCheck(ptRing);
-    if (nResult != MODUS_SUCCESS) { return nResult; }
-    if (wRequired >= ptRing->hwBufferSize) { return MODUS_EMAX; }
-    wUsed = ((uint32_t)ptRing->hwWriteIndex + ptRing->hwBufferSize
-             - ptRing->hwReadIndex) % ptRing->hwBufferSize;
-    if (wRequired > ((uint32_t)ptRing->hwBufferSize - 1U - wUsed)) {
+    object_ring_buffer_t *ptRing = &ptBase->tRingBuffer;
+    wRet = _mbase_CheckRing(ptRing);
+    if (wRet != MODUS_SUCCESS) {
+        return wRet;
+    }
+
+    const uint16_t hwSize = ptRing->hwBufferSize;
+    const uint32_t wRequired = (uint32_t)hwLength + 2U;
+    if (wRequired >= hwSize) {
+        return MODUS_EMAX;
+    }
+    if (wRequired + _mbase_RingUsed(ptRing) >= hwSize) {
         return MODUS_EAGAIN;
     }
-    hwCursor = ptRing->hwWriteIndex;
-    for (uint32_t i = 0U; i < wRequired; ++i) {
-        uint8_t chByte = 0U;
-        if (i == 0U) { chByte = (uint8_t)(hwLength & 0xFFU); }
-        else if (i == 1U) { chByte = (uint8_t)(hwLength >> 8); }
-        else { chByte = pchMsgBuffer[i - 2U]; }
-        ptRing->buffer[hwCursor] = chByte;
-        hwCursor = (uint16_t)(((uint32_t)hwCursor + 1U)
-                             % ptRing->hwBufferSize);
+
+    const uint16_t hwHeader = ptRing->hwWriteIndex;
+    ptRing->buffer[hwHeader] = (uint8_t)(hwLength & 0xFFU);
+    ptRing->buffer[_mbase_Advance(hwHeader, 1U, hwSize)] =
+        (uint8_t)(hwLength >> 8U);
+    const uint16_t hwStart = _mbase_Advance(hwHeader, 2U, hwSize);
+    const uint16_t hwTail = (uint16_t)(hwSize - hwStart);
+    const uint16_t hwFirst = hwLength < hwTail ? hwLength : hwTail;
+    memcpy(&ptRing->buffer[hwStart], pchMsgBuffer, hwFirst);
+    if (hwFirst < hwLength) {
+        memcpy(ptRing->buffer, &pchMsgBuffer[hwFirst], hwLength - hwFirst);
     }
-    /* Publish only after both length and payload have been copied. */
-    ptRing->hwWriteIndex = hwCursor;
-    ptBase->wEvent |= Modus_Event_Transition;
+
+    /* Only a complete record can become visible to the next foreground call. */
+    ptRing->hwWriteIndex = _mbase_Advance(hwStart, hwLength, hwSize);
+    _mbase_PostEvents(ptBase, Modus_Event_Transition);
     return MODUS_SUCCESS;
 }
 
 /** @copydoc mbase_MessagePendFromRing */
 int mbase_MessagePendFromRing(modus_base_t *ptBase, uint8_t *pchMsgBuffer,
-                            uint16_t hwMaxSize)
+                              uint16_t hwMaxSize)
 {
-    object_ring_buffer_t *ptRing = NULL;
-    uint32_t wUsed = 0U;
-    uint16_t hwLength = 0U;
-    uint16_t hwCursor = 0U;
-    int nResult = MODUS_SUCCESS;
-    if ((ptBase == NULL) || (pchMsgBuffer == NULL) || (hwMaxSize == 0U)) {
+    if (ptBase == NULL || pchMsgBuffer == NULL || hwMaxSize == 0U) {
         return MODUS_EINVAL;
     }
-    ptRing = &ptBase->tRingBuffer;
-    nResult = mbase_MessageRingCheck(ptRing);
-    if (nResult != MODUS_SUCCESS) { return nResult; }
-    wUsed = ((uint32_t)ptRing->hwWriteIndex + ptRing->hwBufferSize
-             - ptRing->hwReadIndex) % ptRing->hwBufferSize;
-    if (wUsed == 0U) { return 0; }
-    if (wUsed < 2U) { return MODUS_EIO; }
-    hwCursor = ptRing->hwReadIndex;
-    hwLength = ptRing->buffer[hwCursor];
-    hwCursor = (uint16_t)(((uint32_t)hwCursor + 1U)
-                         % ptRing->hwBufferSize);
-    hwLength |= (uint16_t)((uint16_t)ptRing->buffer[hwCursor] << 8);
-    hwCursor = (uint16_t)(((uint32_t)hwCursor + 1U)
-                         % ptRing->hwBufferSize);
-    if ((hwLength == 0U) || (((uint32_t)hwLength + 2U) > wUsed)) {
+    object_ring_buffer_t *ptRing = &ptBase->tRingBuffer;
+    const int wRet = _mbase_CheckRing(ptRing);
+    if (wRet != MODUS_SUCCESS) {
+        return wRet;
+    }
+    const uint16_t hwUsed = _mbase_RingUsed(ptRing);
+    if (hwUsed == 0U) {
+        return 0;
+    }
+    if (hwUsed < 2U) {
         return MODUS_EIO;
     }
-    if (hwLength > hwMaxSize) { return MODUS_EMAX; }
-    for (uint16_t i = 0U; i < hwLength; ++i) {
-        pchMsgBuffer[i] = ptRing->buffer[hwCursor];
-        hwCursor = (uint16_t)(((uint32_t)hwCursor + 1U)
-                             % ptRing->hwBufferSize);
+
+    const uint16_t hwSize = ptRing->hwBufferSize;
+    const uint16_t hwHeader = ptRing->hwReadIndex;
+    const uint16_t hwHigh = _mbase_Advance(hwHeader, 1U, hwSize);
+    const uint16_t hwLength = (uint16_t)(ptRing->buffer[hwHeader] |
+        ((uint32_t)ptRing->buffer[hwHigh] << 8U));
+    if (hwLength == 0U || (uint32_t)hwLength + 2U > hwUsed) {
+        return MODUS_EIO;
     }
-    ptRing->hwReadIndex = hwCursor;
+    if (hwLength > hwMaxSize) {
+        return MODUS_EMAX;
+    }
+
+    const uint16_t hwStart = _mbase_Advance(hwHeader, 2U, hwSize);
+    const uint16_t hwTail = (uint16_t)(hwSize - hwStart);
+    const uint16_t hwFirst = hwLength < hwTail ? hwLength : hwTail;
+    memcpy(pchMsgBuffer, &ptRing->buffer[hwStart], hwFirst);
+    if (hwFirst < hwLength) {
+        memcpy(&pchMsgBuffer[hwFirst], ptRing->buffer, hwLength - hwFirst);
+    }
+    ptRing->hwReadIndex = _mbase_Advance(hwStart, hwLength, hwSize);
     return (int)hwLength;
 }
 
 /**
  * Function: mbase_ShareMemInit
  * ----------------------------
- * This function initializes the shared memory for a base object. It checks if the base and shared memory 
- * pointers are not NULL, clears the shared memory buffer, and returns a status code indicating the result.
+ * This function initializes the shared memory for a base object. It checks if
+ * the base and shared memory
+ * pointers are not NULL, clears the shared memory buffer, and returns a status
+ * code indicating the result.
  *
  * Parameters: 
  * ptBase: A pointer to the modus_base_t structure to initialize.
- * ptShareMem: A pointer to the share_mem_t structure containing the shared memory configuration.
+ * ptShareMem: A pointer to the share_mem_t structure containing the shared
+ * memory configuration.
  *
  * Returns: 
- * MODUS_SUCCESS if the function runs successfully, MODUS_EINVAL if any of the pointers is NULL or if the 
+ * MODUS_SUCCESS if the function runs successfully, MODUS_EINVAL if any of the
+ * pointers is NULL or if the
  * shared memory buffer is NULL or has a size of zero.
  */
 int mbase_ShareMemInit(modus_base_t *ptBase, share_mem_t *ptShareMem)
 {
-    // Check for null pointers
-    if (NULL == ptBase || NULL == ptShareMem) {
+    if (ptBase == NULL || ptShareMem == NULL ||
+        ptShareMem->pchBuffer == NULL || ptShareMem->hwSize == 0U) {
         return MODUS_EINVAL;
     }
-
-    // Initialize the shared memory structure
+    memset(ptShareMem->pchBuffer, 0, ptShareMem->hwSize);
     ptBase->ptShareMem = ptShareMem;
-    if(ptShareMem->pchBuffer != NULL && ptShareMem->hwSize > 0) {
-        uint8_t *pchBuffer = (uint8_t *)ptShareMem->pchBuffer;
-        // Clear the shared memory buffer
-        memset(pchBuffer, 0, ptShareMem->hwSize);
-    } else {
-        // If the buffer is NULL or size is zero, return an error
-        return MODUS_EINVAL;
-    }
-
     return MODUS_SUCCESS;
 }
 
 /**
  * Function: mbase_ShareMemRead
  * ----------------------------
- * This function retrieves the shared memory pointer for a base object with a specific ID. It traverses 
- * a list of base objects, finds the one with the given ID, and returns its shared memory pointer. 
+ * This function retrieves the shared memory pointer for a base object with a
+ * specific ID. It traverses
+ * a list of base objects, finds the one with the given ID, and returns its
+ * shared memory pointer.
  * If no base object with the given ID is found, it returns NULL.
  *
  * Parameters: 
  * wId: The ID of the base object to retrieve the shared memory pointer from.
  *
  * Returns: 
- * A pointer to the shared memory structure of the base object, or NULL if no base object with the given ID is found.
+ * A pointer to the shared memory structure of the base object, or NULL if no
+ * base object with the given ID is found.
  */
 share_mem_t* mbase_ShareMemRead(uint32_t wId)
 {
@@ -407,27 +378,11 @@ share_mem_t* mbase_ShareMemRead(uint32_t wId)
         return NULL;
     }
 
-    mlist_item_t *ptListItemDes = tListObject.tListEnd.ptPrevious;
-    modus_base_t *ptBaseDes;
-
-    // Find the list item with the given ID
-    for (; ptListItemDes != &tListObject.tListEnd; ptListItemDes = ptListItemDes->ptPrevious) {
-        if(ptListItemDes->wItemValue == wId)
-            break;
-    }
-
-    if(ptListItemDes != &tListObject.tListEnd)
-    {
-        ptBaseDes = ptListItemDes->pvOwner;
-        MODUS_ASSERT(NULL != ptBaseDes);
-        // Return the shared memory pointer
-        return ptBaseDes->ptShareMem;
-    }
-    else
-    {
-        // If the item was not found, return NULL
+    modus_base_t *ptBase = NULL;
+    if (_mbase_Find(wId, &ptBase) != MODUS_SUCCESS) {
         return NULL;
     }
+    return ptBase->ptShareMem;
 }
 
 /**
@@ -445,16 +400,17 @@ void mbase_DebugListBase(void)
 {
     MLOG(D, "List all object:\n");
 
-    /* Defensive: if the list hasn't been initialised, the end pointers may be NULL
-       and walking them will crash. Detect an uninitialised list and print a
-       friendly message instead. */
-    if (tListObject.tListEnd.ptPrevious == NULL || tListObject.tListEnd.ptNext == NULL || tListObject.wNumberOfItems == 0) {
+    if (s_tListObject.tListEnd.ptPrevious == NULL ||
+        s_tListObject.tListEnd.ptNext == NULL ||
+        s_tListObject.wNumberOfItems == 0) {
         MLOG(D, "    <empty>\n");
         return;
     }
 
     /* Traverse the list and print each item's ID */
-    for (mlist_item_t *ptListItemDes = tListObject.tListEnd.ptPrevious; ptListItemDes != &tListObject.tListEnd; ptListItemDes = ptListItemDes->ptPrevious) {
+    for (mlist_item_t *ptListItemDes = s_tListObject.tListEnd.ptPrevious;
+         ptListItemDes != &s_tListObject.tListEnd;
+         ptListItemDes = ptListItemDes->ptPrevious) {
         MLOGF(D, "    item id: 0x%x\n", (unsigned)ptListItemDes->wItemValue);
     }
 }
@@ -473,5 +429,5 @@ void mbase_DebugListBase(void)
 mlist_t* mbase_GetBaseList(void)
 {
     // Return a reference to the global list object
-    return &tListObject;
+    return &s_tListObject;
 }

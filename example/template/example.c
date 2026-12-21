@@ -90,7 +90,7 @@ int example_Run(uintptr_t wObjectAddr)
 {
     int      wRet = MODUS_SUCCESS;
     uint32_t wEvent;
-    uint8_t  chRingBufferMsg[16];
+    uint8_t  chRingBufferMsg[20] = {0};
 
     example_t *ptThis = (example_t *)wObjectAddr;
     if (ptThis == NULL) {
@@ -103,12 +103,14 @@ int example_Run(uintptr_t wObjectAddr)
         example_EventHandle(ptThis, wEvent);
     }
 
-    uint16_t hwLength = mbase_MessagePendFromRing(ptThis->ptBase,
-                                                  chRingBufferMsg,
-                                                  sizeof(chRingBufferMsg));
-    if (hwLength > 0) {
-        MLOG(I, "get chRingBufferMsg, length: ", hwLength);
-        tExampleShareMem.value2 = hwLength;
+    const int wLength = mbase_MessagePendFromRing(ptThis->ptBase,
+        chRingBufferMsg, sizeof(chRingBufferMsg));
+    if (wLength < 0) {
+        return wLength;
+    }
+    if (wLength > 0) {
+        MLOG(I, "get chRingBufferMsg, length: ", wLength);
+        tExampleShareMem.value2 = (uint32_t)wLength;
     }
 
     /* logic or state machine programs */
@@ -153,14 +155,8 @@ int example_Init(uintptr_t wObjectAddr, uintptr_t wObjectCfgAddr)
     }
 
     s_tExampleBaseCfg.wParent = wObjectAddr;
-    if (ptCfg->pchRingBuffer != NULL && ptCfg->hwRingSize != 0) {
-        with(ptThis->ptBase) {
-            _->tRingBuffer.buffer      = ptCfg->pchRingBuffer;
-            _->tRingBuffer.hwBufferSize = ptCfg->hwRingSize;
-            _->tRingBuffer.hwWriteIndex = 0;
-            _->tRingBuffer.hwReadIndex  = 0;
-        };
-    }
+    s_tExampleBaseCfg.pchRingBuffer = ptCfg->pchRingBuffer;
+    s_tExampleBaseCfg.hwRingSize = ptCfg->hwRingSize;
 
     return mbase_Init(ptThis->ptBase, &s_tExampleBaseCfg);
 }
