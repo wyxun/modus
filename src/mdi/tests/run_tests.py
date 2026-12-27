@@ -126,9 +126,11 @@ def main():
         (work / "modus_init_under_test.h").write_text(source[start:end],
                                                      encoding="utf-8")
         exe = work / ("startup.exe" if os.name == "nt" else "startup")
-        run([host, *common, f"-I{work}", HERE / "startup.c", "-o", exe])
-        run([exe])
-        print("PASS actual modus_Init: board ready before logs/business Init")
+        for flags in ([], ["-D__NO_USE_LOG__"]):
+            run([host, *common, *flags, f"-I{work}", HERE / "startup.c",
+                 "-o", exe])
+            run([exe])
+        print("PASS modus_Init board order, init results and logging on/off")
 
         negatives = {
             "wrong_sample_type": 'MDI_PWM_Frame(bridge) x = {0}; '

@@ -96,7 +96,7 @@ typedef enum {
     Modus_Event28 = 1 << 28,
     Modus_Event29 = 1 << 29,
     Modus_Event_Timeout = 1 << 30,
-    Modus_Event_Transition = (uint32_t)(1 << 31),
+    Modus_Event_Transition = 1U << 31,
 } Modus_Event;
 
 // Define MODUS IDs

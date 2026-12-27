@@ -67,10 +67,6 @@ extern const uint8_t Image$$init_infos$$Limit;
  */
 void modus_Init(modus_t *ptModus)
 {
-    const modus_init_info_t *start = NULL;
-    const modus_init_info_t *stop  = NULL;
-
-    // Check if the input parameter is NULL
     if (ptModus == NULL) {
         MLOG(E, "Error: ptModus is NULL.\n");
         return;
@@ -83,32 +79,31 @@ void modus_Init(modus_t *ptModus)
     MLOG(I, (uint8_t *)&MODUSVersion, 4);
     MLOG(I, "\n");
 
-    /* 将调用方提供的默认 Flash 注入 mstorage 层，
-     * 使 ptFlash == NULL 的 mstorage 实例在 Init 时自动绑定 */
     mstorage_SetDefaultFlash(ptModus->ptAppFlash);
 
-
-if ((const void *)__start_init_infos != NULL && (const void *)__stop_init_infos != NULL &&
-    __start_init_infos < __stop_init_infos) {
-    start = __start_init_infos;
-    stop  = __stop_init_infos;
-}
+    const modus_init_info_t *ptStart = __start_init_infos;
+    const modus_init_info_t *ptStop = __stop_init_infos;
 #ifdef __ARMCC_VERSION
-else {
-    /* armlink provides Image$$<sec>$$Base/Limit as addresses — take address & cast */
-    const modus_init_info_t *arm_start = (const modus_init_info_t *)&Image$$init_infos$$Base;
-    const modus_init_info_t *arm_stop  = (const modus_init_info_t *)&Image$$init_infos$$Limit;
-    if ((const void *)arm_start != NULL && (const void *)arm_stop != NULL && arm_start < arm_stop) {
-        start = arm_start;
-        stop  = arm_stop;
+    if (ptStart == NULL || ptStop == NULL || ptStart >= ptStop) {
+        /* armlink exposes the table boundaries as object addresses. */
+        ptStart = (const modus_init_info_t *)&Image$$init_infos$$Base;
+        ptStop = (const modus_init_info_t *)&Image$$init_infos$$Limit;
     }
-}
 #endif
 
-    if (start != NULL && stop != NULL && start < stop) {
-        for (const modus_init_info_t *info = start; info < stop; ++info) {
-            if (info->pfcnInitFunc) {
-                info->pfcnInitFunc(info->wObjectAddr, info->wConfigAddr);
+    /* A declined registration must not silence later diagnostics or services. */
+    if (ptStart != NULL && ptStop != NULL) {
+        for (const modus_init_info_t *ptInfo = ptStart; ptInfo < ptStop;
+             ++ptInfo) {
+            if (ptInfo->pfcnInitFunc == NULL) {
+                continue;
+            }
+            const int iResult = ptInfo->pfcnInitFunc(ptInfo->wObjectAddr,
+                                                     ptInfo->wConfigAddr);
+            if (iResult != MODUS_SUCCESS) {
+                MLOGF(E, "init[%u] obj=%p err=%d\r\n",
+                      (unsigned)(ptInfo - ptStart),
+                      (void *)ptInfo->wObjectAddr, iResult);
             }
         }
     }
@@ -255,6 +250,8 @@ void modus_Clock(void)
  */
 void assert_failed(char *file, uint32_t line)
 {
+    (void)file;
+    (void)line;
     MLOGF(E, "assert failed--> %s on line: %u\n", file, (unsigned)line);
     while(1);
 }

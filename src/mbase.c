@@ -407,11 +407,15 @@ void mbase_DebugListBase(void)
         return;
     }
 
-    /* Traverse the list and print each item's ID */
-    for (mlist_item_t *ptListItemDes = s_tListObject.tListEnd.ptPrevious;
-         ptListItemDes != &s_tListObject.tListEnd;
-         ptListItemDes = ptListItemDes->ptPrevious) {
-        MLOGF(D, "    item id: 0x%x\n", (unsigned)ptListItemDes->wItemValue);
+    /* ID peers are adjacent. The end marker can share a valid object's ID. */
+    const mlist_item_t *ptEnd = &s_tListObject.tListEnd;
+    for (const mlist_item_t *ptItem = ptEnd->ptPrevious; ptItem != ptEnd;
+         ptItem = ptItem->ptPrevious) {
+        if (ptItem->ptPrevious != ptEnd &&
+            ptItem->wItemValue == ptItem->ptPrevious->wItemValue) {
+            MLOGF(W, "duplicate id=0x%x\r\n", (unsigned)ptItem->wItemValue);
+        }
+        MLOGF(D, "    item id: 0x%x\n", (unsigned)ptItem->wItemValue);
     }
 }
 
