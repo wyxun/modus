@@ -59,12 +59,21 @@ def main():
         print("PASS parser token, integer, float, bool, hex and generic contracts")
 
         io = work / "test_mshell_io.exe"
-        run([compiler, *flags, "-DMSHELL_USE_RTT_DEFAULT=0",
-             HERE / "test_mshell_io.c",
-             ROOT / "src/mdebug/mshell.c",
-             ROOT / "src/mdebug/mshell_parse.c", "-o", io])
-        run([io])
-        print("PASS fake IO, Tab, backspace, overflow recovery and replies")
+        for extra in ([], ["-DMSHELL_LINE_SIZE=320", "-funsigned-char"]):
+            run([compiler, *flags, *extra, "-DMSHELL_USE_RTT_DEFAULT=0",
+                 HERE / "test_mshell_io.c",
+                 ROOT / "src/mdebug/mshell.c",
+                 ROOT / "src/mdebug/mshell_parse.c", "-o", io])
+            run([io])
+        print("PASS IO, editing, RX loss, transport changes and line limits")
+
+        # The IO fixture stubs logging. Compile the actual no-log macros too.
+        run([compiler, "-std=c11", "-Wall", "-Wextra", "-Werror",
+             "-D__NO_USE_LOG__", "-DMSHELL_USE_RTT_DEFAULT=0", "-fsyntax-only",
+             f"-I{ROOT / 'src'}", f"-I{ROOT / 'src/mdebug'}",
+             f"-I{ROOT / 'src/utilities'}", f"-I{ROOT / 'lib/perf_counter'}",
+             f"-I{ROOT / 'lib/plooc'}", ROOT / "src/mdebug/mshell.c"])
+        print("PASS MShell with logging disabled")
 
         for target, source, include in (
             ("--target=armv7em-none-eabi", "src/arch/cortex-m/mdebug_cm.c",

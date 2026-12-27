@@ -79,6 +79,12 @@ def main():
         assert "mdi/feature/" not in dependencies.replace("\\", "/")
         print("PASS standalone public header: core only")
 
+        exe = work / ("uart_stream.exe" if os.name == "nt" else "uart_stream")
+        run([host, *common, HERE / "uart_stream.c",
+             ROOT / "modus/src/utilities/mringbuf.c", "-o", exe])
+        run([exe])
+        print("PASS UART stream RX loss between status reads")
+
         exe = work / ("contract.exe" if os.name == "nt" else "contract")
         run([host, *common, HERE / "contract.c", "-o", exe])
         run([exe])

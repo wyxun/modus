@@ -148,8 +148,8 @@ C_DEFS = \
     -D__COMPILER_HAS_GNU_EXTENSIONS__=1 \
     -DTRACE_USE_LIBC_PRINTF=0
 
-# TRACE_MCU macros — only needed when trace.c is compiled (MSHELL_ENABLE=1)
-ifneq ($(MSHELL_ENABLE),0)
+# Both the console and stand-alone logging include the trace backend.
+ifneq ($(filter %/trace.c,$(MODUS_SRCS)),)
     C_DEFS += -DTRACE_MCU_WRITE_STRING(s)=SEGGER_RTT_WriteString(0,(s))
     C_DEFS += -DTRACE_MCU_WRITE_BUFFER(p,l)=SEGGER_RTT_Write(0,(p),(l))
 endif

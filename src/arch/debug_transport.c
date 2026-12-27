@@ -4,7 +4,7 @@
 #if defined(__riscv)
 /* RISC-V: RTT 暂未验证，仅占位 */
 #else
-#   include "segger_rtt/SEGGER_RTT.h"
+#   include "mdebug/segger_rtt/SEGGER_RTT.h"
 #endif
 
 /**

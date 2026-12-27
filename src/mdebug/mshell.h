@@ -37,6 +37,9 @@
 #   define MSHELL_USE_RTT_DEFAULT   1
 #endif
 
+/* The missing byte may have been a sign, a digit or a line terminator. */
+#define MSHELL_READ_LOST (~0U)
+
 /* 自动注册命令宏：在任何 .c 文件中使用，无需手动初始化。
  * 它会在 init_infos 章节中产生一个初始化项，由 modus_Init() 自动触发注册。
  */
@@ -56,7 +59,11 @@
 
 /**
  * @brief mshell I/O 后端接口
- *   pfcnRead  — 非阻塞读，无数据返回 0
+ *   pfcnRead  — 非阻塞读，返回 0..hwSize 个字节，无数据返回 0。
+ *   输入丢失返回 MSHELL_READ_LOST。任何大于 hwSize 的返回值均使
+ *   本批数据及未完成的行失效。后端须先排空受影响的队列数据，
+ *   Shell 从后续可信输入的第一个 CR 或 LF 之后恢复解析。
+ *   支持可打印 ASCII、Tab、BS、DEL、CR 和 LF，其他字节使整行失效。
  *   pfcnWrite — 输出 hwSize 字节
  */
 typedef struct {
@@ -80,6 +87,8 @@ typedef struct {
 
 /**
  * @brief 设置 I/O 后端（不调用则默认使用 RTT）
+ * @note 在两次 Poll 之间换源。首次绑定和重复绑定同一后端可直接读取。
+ *       换源或切回后先丢弃到该源的首个可信 CR/LF。
  * @param ptIO 指向静态/全局 mshell_io_t，生命周期须覆盖整个运行周期
  */
 void mshell_SetIO(const mshell_io_t *ptIO);

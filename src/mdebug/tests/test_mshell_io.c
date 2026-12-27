@@ -14,6 +14,7 @@ static size_t s_input_offset;
 static char s_output[4096];
 static size_t s_output_length;
 static unsigned s_handler_calls;
+static unsigned s_wReadFault;
 static char s_last_args[MSHELL_LINE_SIZE];
 
 uint8_t g_chGLogMask = 0U;
@@ -47,6 +48,11 @@ static unsigned fake_read(char *buffer, unsigned capacity)
     size_t count = remaining < capacity ? remaining : capacity;
     memcpy(buffer, &s_input[s_input_offset], count);
     s_input_offset += count;
+    if (s_wReadFault != 0U) {
+        const unsigned wFault = s_wReadFault;
+        s_wReadFault = 0U;
+        return wFault;
+    }
     return (unsigned)count;
 }
 
@@ -118,6 +124,100 @@ int main(void)
     feed_and_poll("capture abc\bX\n", strlen("capture abc\bX\n"));
     assert(s_handler_calls == 4U);
     assert(strcmp(s_last_args, "abX") == 0);
+
+    /* A backend reporting an impossible count invalidates the whole read. */
+    s_wReadFault = 9U;
+    feed_and_poll("capture\r", 8U);
+    assert(s_handler_calls == 4U);
+    feed_and_poll("capture unsafe\r\n", strlen("capture unsafe\r\n"));
+    assert(s_handler_calls == 4U);
+    assert(strstr(s_output, "Input data lost.") != NULL);
+
+    /* A gap after CR must not swallow the next trusted LF as a CRLF. */
+    feed_and_poll("capture ok\r", strlen("capture ok\r"));
+    assert(s_handler_calls == 5U);
+    s_wReadFault = MSHELL_READ_LOST;
+    mshell_Poll();
+    feed_and_poll("\ncapture next\r", strlen("\ncapture next\r"));
+    assert(s_handler_calls == 6U);
+    assert(strcmp(s_last_args, "next") == 0);
+
+    /* Fragmented input cannot be repaired by backspace or a second gap. */
+    feed_and_poll("capture ", 8U);
+    const size_t wBefore = s_output_length;
+    s_wReadFault = MSHELL_READ_LOST;
+    feed_and_poll("\r", 1U);
+    feed_and_poll("0.5\b", 4U);
+    s_wReadFault = MSHELL_READ_LOST;
+    mshell_Poll();
+    mshell_Poll();
+    feed_and_poll(" 0.1\r\n", 6U);
+    assert(s_handler_calls == 6U);
+    assert(strcmp(s_output + wBefore, "\r\nInput data lost.\r\n> ") == 0);
+    feed_and_poll("capture clean\n", strlen("capture clean\n"));
+    assert(s_handler_calls == 7U);
+    assert(strcmp(s_last_args, "clean") == 0);
+
+    /* Dropping any of the UTF-8 minus bytes would reverse the setpoint. */
+    const size_t wBadInput = s_output_length;
+    feed_and_poll("capture \xe2", 9U);
+    mshell_Poll();
+    feed_and_poll("\x88\x92", 2U);
+    feed_and_poll("0.5\b\r\n", 6U);
+    assert(s_handler_calls == 7U);
+    assert(strcmp(s_output + wBadInput, "\r\nInput data lost.\r\n> ") == 0);
+
+    /* Embedded NUL, unsupported control and invalid prefix each poison
+     * only that line. A clean command can follow in the same read. */
+    static const char s_achBytes[] =
+        "cap\0ture bad\r"
+        "capture 1\x1b" "2\n"
+        "\xff" "capture 3\r\n"
+        "capture\t-0.5X\x7f\r";
+    feed_and_poll(s_achBytes, sizeof(s_achBytes) - 1U);
+    assert(s_handler_calls == 8U);
+    assert(strcmp(s_last_args, "-0.5") == 0);
+
+    /* An extra 256 bytes must never alias an existing short command. */
+    const size_t wName = strlen("capture");
+    char achAlias[sizeof("capture") - 1U + 256U + sizeof(" 0.5\r") - 1U];
+    memcpy(achAlias, "capture", wName);
+    memset(achAlias + wName, 'X', 256U);
+    memcpy(achAlias + wName + 256U, " 0.5\r", sizeof(" 0.5\r") - 1U);
+    feed_and_poll(achAlias, sizeof(achAlias));
+    assert(s_handler_calls == 8U);
+    if (sizeof(achAlias) <= MSHELL_LINE_SIZE) {
+        assert(strstr(s_output, "Unknown command.") != NULL);
+    }
+
+    /* An input boundary cannot join two different transports. */
+    static const mshell_io_t s_tOther = { fake_read, fake_write };
+    feed_and_poll("capture ", 8U);
+    mshell_SetIO(&s_tOther);
+    feed_and_poll("0.5\r", 4U);
+    assert(s_handler_calls == 8U);
+
+    feed_and_poll("capture ", 8U);
+    mshell_SetIO(&s_tOther);
+    feed_and_poll("-0.5\r", 5U);
+    assert(s_handler_calls == 9U);
+    assert(strcmp(s_last_args, "-0.5") == 0);
+
+    mshell_SetIO(&io);
+    feed_and_poll("\ncapture good\r", sizeof("\ncapture good\r") - 1U);
+    assert(s_handler_calls == 10U);
+    assert(strcmp(s_last_args, "good") == 0);
+
+    /* A delimiter from B cannot authorize the queued suffix from A. */
+    feed_and_poll("unknown ", 8U);
+    mshell_SetIO(&s_tOther);
+    feed_and_poll("\n", 1U);
+    mshell_SetIO(&io);
+    feed_and_poll("capture stale\r", sizeof("capture stale\r") - 1U);
+    assert(s_handler_calls == 10U);
+    feed_and_poll("capture next\r", sizeof("capture next\r") - 1U);
+    assert(s_handler_calls == 11U);
+    assert(strcmp(s_last_args, "next") == 0);
 
     mshell_Write("direct reply\r\n");
     assert(strstr(s_output, "direct reply\r\n") != NULL);

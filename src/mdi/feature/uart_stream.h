@@ -169,8 +169,10 @@ MDI_INLINE bool mdi_uart_stream_IsBusy(mdi_uart_stream_state_t *ptState)
 
 /**
  * @brief Bind direct register primitives to one foreground/ISR stream.
- * @note RX_LOST acknowledges hardware overrun. TX_COMPLETE must require both
- * the physical TC flag and enabled TC interrupt: RX IRQs may occur while
+ * @note Sample RX_READY before RX_LOST so a new byte cannot clear its own
+ * error on RX_READ before the error check. RX_LOST may acknowledge a
+ * corrupt byte but preserves any valid one. Recheck readiness after loss.
+ * TX_COMPLETE requires both TC and its enabled interrupt: RX IRQs may occur while
  * foreground primes the idle transmitter, whose TC flag can still be set.
  */
 #define MDI_UART_STREAM_BIND(                                                   \
@@ -212,11 +214,13 @@ MDI_INLINE bool mdi_uart_stream_IsBusy(mdi_uart_stream_state_t *ptState)
         if (mdi_uart_stream_Status(&(STATE)) != MDI_OK) {                       \
             return;                                                             \
         }                                                                       \
+        bool bRxReady = RX_READY((UART));                                       \
         if (RX_LOST((UART))) {                                                  \
             atomic_store_explicit(&(STATE).chRxOverrun, 1U,                     \
                                   memory_order_relaxed);                        \
+            bRxReady = RX_READY((UART));                                        \
         }                                                                       \
-        if (RX_READY((UART)) &&                                                 \
+        if (bRxReady &&                                                         \
             mringbuf_Write(&(STATE).tRxQueue, RX_READ((UART))) == 0U) {         \
             atomic_store_explicit(&(STATE).chRxOverrun, 1U,                     \
                                   memory_order_relaxed);                        \

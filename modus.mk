@@ -80,13 +80,16 @@ endif
 
 # Source files — debug (mshell + trace + SEGGER_RTT)
 # ---------------------------------------------------------------------------
-MODUS_SRCS_DEBUG = \
-    $(MODUS_ROOT)/src/mdebug/mshell.c \
-    $(MODUS_ROOT)/src/mdebug/mshell_parse.c \
+MODUS_SRCS_TRACE = \
     $(MODUS_ROOT)/src/mdebug/trace.c \
     $(MODUS_ROOT)/src/mdebug/trace_fmt.c \
     $(MODUS_ROOT)/src/mdebug/util_debug.c \
     $(MODUS_ROOT)/src/mdebug/segger_rtt/SEGGER_RTT.c
+
+MODUS_SRCS_DEBUG = \
+    $(MODUS_ROOT)/src/mdebug/mshell.c \
+    $(MODUS_ROOT)/src/mdebug/mshell_parse.c \
+    $(MODUS_SRCS_TRACE)
 
 MODUS_SRCS_ARCH += \
     $(MODUS_ROOT)/src/arch/debug_transport.c
@@ -122,6 +125,8 @@ MODUS_SRCS = $(MODUS_SRCS_CORE) $(MODUS_SRCS_ARCH)
 
 ifneq ($(MSHELL_ENABLE),0)
 MODUS_SRCS += $(MODUS_SRCS_DEBUG)
+else ifneq ($(MODUS_USE_LOG),0)
+MODUS_SRCS += $(MODUS_SRCS_TRACE)
 endif
 
 ifneq ($(MWAVEFORM_ENABLE),0)

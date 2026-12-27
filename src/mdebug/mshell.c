@@ -28,10 +28,17 @@ static const mshell_io_t s_tRttIO = {
 
 /*============================ PRIVATE DATA ==================================*/
 
+typedef enum {
+    MSHELL_LINE_READY,
+    MSHELL_LINE_TOO_LONG,
+    MSHELL_LINE_LOST
+} mshell_line_state_t;
+
 typedef struct {
     char   achLine[MSHELL_LINE_SIZE];
     size_t chLen;
-    bool   bDiscardingLine;
+    char   chPrev;
+    mshell_line_state_t eLineState;
 } mshell_cb_t;
 
 static const mshell_cmd_t *s_aptCmds[MSHELL_MAX_CMDS];
@@ -69,6 +76,7 @@ static void cmd_help(const char *args)
 static void cmd_ver(const char *args)
 {
     (void)args;
+#ifndef __NO_USE_LOG__
     extern const struct {
         uint8_t chPurpose;
         uint8_t chInterface;
@@ -76,11 +84,12 @@ static void cmd_ver(const char *args)
         uint8_t chMinor;
     } MODUSVersion;
 
-    MLOGF(I, "MODUS v%d.%d.%d.%d\r\n", 
+    MLOGF(I, "MODUS v%d.%d.%d.%d\r\n",
                 MODUSVersion.chPurpose,
                 MODUSVersion.chInterface,
                 MODUSVersion.chMajor,
                 MODUSVersion.chMinor);
+#endif
 }
 
 /*============================ BUILTIN: list =================================*/
@@ -223,11 +232,11 @@ static void dispatch(void)
     while (*pchEnd != ' ' && *pchEnd != '\t' && *pchEnd != '\0') {
         pchEnd++;
     }
-    uint8_t chNameLen = (uint8_t)(pchEnd - pch);
+    const size_t wNameLen = (size_t)(pchEnd - pch);
 
     for (uint8_t i = 0; i < s_chCmdCount; i++) {
-        if (strlen(s_aptCmds[i]->pchName) == chNameLen &&
-            memcmp(s_aptCmds[i]->pchName, pch, chNameLen) == 0) {
+        if (strlen(s_aptCmds[i]->pchName) == wNameLen &&
+            memcmp(s_aptCmds[i]->pchName, pch, wNameLen) == 0) {
             s_aptCmds[i]->pfcnHandle(mshell_SkipSpaces(pchEnd));
             return;
         }
@@ -239,6 +248,16 @@ static void dispatch(void)
 
 void mshell_SetIO(const mshell_io_t *ptIO)
 {
+    if (ptIO == s_ptIO) {
+        return;
+    }
+    /* An inactive backend may still have the suffix of a damaged line.
+     * A delimiter from another backend cannot validate that suffix. */
+    if (s_ptIO != NULL) {
+        s_tShell.chLen = 0U;
+        s_tShell.eLineState = MSHELL_LINE_LOST;
+    }
+    s_tShell.chPrev = 0;
     s_ptIO = ptIO;
 }
 
@@ -256,7 +275,6 @@ void mshell_Poll(void)
 {
     /* 延迟初始化（只执行一次） */
     static bool s_bInited = false;
-    static char s_chPrev = 0; /* 用于处理 \r\n 原子性 */
 
     if (!s_bInited) {
         s_bInited = true;
@@ -293,24 +311,32 @@ void mshell_Poll(void)
     char     achBuf[8];
     unsigned hwRead = s_ptIO->pfcnRead(achBuf, sizeof(achBuf));
     if (hwRead == 0) return;
+    if (hwRead > sizeof(achBuf)) {
+        /* Neither a previous CR nor this batch can frame the next line. */
+        s_tShell.chPrev = 0;
+        s_tShell.chLen = 0U;
+        s_tShell.eLineState = MSHELL_LINE_LOST;
+        return;
+    }
 
     for (unsigned i = 0; i < hwRead; i++) {
         char c = achBuf[i];
 
         /* 处理 \r\n：如果当前是 \n 且上一个是 \r，则跳过 */
-        if (c == '\n' && s_chPrev == '\r') {
-            s_chPrev = c;
+        if (c == '\n' && s_tShell.chPrev == '\r') {
+            s_tShell.chPrev = c;
             continue;
         }
-        s_chPrev = c;
+        s_tShell.chPrev = c;
 
         /* 回车/换行：执行命令 */
         if (c == '\r' || c == '\n') {
-            if (s_tShell.bDiscardingLine) {
-                mshell_Write("\r\nInput line too long.\r\n");
+            if (s_tShell.eLineState != MSHELL_LINE_READY) {
+                mshell_Write(s_tShell.eLineState == MSHELL_LINE_LOST
+                             ? "\r\nInput data lost.\r\n> "
+                             : "\r\nInput line too long.\r\n> ");
                 s_tShell.chLen = 0U;
-                s_tShell.bDiscardingLine = false;
-                mshell_Write("> ");
+                s_tShell.eLineState = MSHELL_LINE_READY;
             } else if (s_tShell.chLen > 0U) {
                 mshell_Write("\r\n");
                 s_tShell.achLine[s_tShell.chLen] = '\0';
@@ -324,25 +350,28 @@ void mshell_Poll(void)
             continue;
         }
 
+        if (s_tShell.eLineState != MSHELL_LINE_READY) {
+            continue;
+        }
+
         /* 退格/DEL：删除最后一个字符 */
         if (c == '\b' || c == 0x7F) {
-            if (!s_tShell.bDiscardingLine && s_tShell.chLen > 0U) {
+            if (s_tShell.chLen > 0U) {
                 s_tShell.chLen--;
                 mshell_Write("\b \b");
             }
             continue;
         }
 
-        /* 普通可打印字符：入行缓冲 (已关闭回显) */
-        if ((c == '\t') || (c >= 0x20 && c < 0x7F)) {
-            if (s_tShell.bDiscardingLine) {
-                continue;
-            }
-            if (s_tShell.chLen < (MSHELL_LINE_SIZE - 1U)) {
-                s_tShell.achLine[s_tShell.chLen++] = c;
-            } else {
-                s_tShell.bDiscardingLine = true;
-            }
+        /* Silently skipping an unsupported byte can change a number's sign. */
+        if (c != '\t' && (c < 0x20 || c >= 0x7F)) {
+            s_tShell.eLineState = MSHELL_LINE_LOST;
+            continue;
+        }
+        if (s_tShell.chLen < (MSHELL_LINE_SIZE - 1U)) {
+            s_tShell.achLine[s_tShell.chLen++] = c;
+        } else {
+            s_tShell.eLineState = MSHELL_LINE_TOO_LONG;
         }
     }
 }
