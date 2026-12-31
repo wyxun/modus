@@ -1,160 +1,242 @@
 /**
  * @file startup.c
- * @brief Compile the actual modus_Init body with startup dependency stubs.
+ * @brief Exercise linked startup records and public MDI dispatch boundaries.
  * @author Codex
- * @date 2026-10-10
+ * @date 2026-12-31
  */
 #include <assert.h>
-#include <stdbool.h>
-#include <stddef.h>
-#include <stdint.h>
+#include <stdarg.h>
+#include <stdio.h>
 #include <string.h>
-
-#include "global_define.h"
+#include "modus.h"
+#include "mstorage.h"
 #include "mdebug/mshell.h"
 
-typedef struct { void *ptAppFlash; } modus_t;
+typedef struct {
+    modus_base_t tBase;
+    unsigned wRuns;
+    unsigned wClocks;
+} probe_t;
 
-static const modus_init_info_t *s_ptStart;
-static const modus_init_info_t *s_ptStop;
-#define __start_init_infos s_ptStart
-#define __stop_init_infos s_ptStop
+typedef struct {
+    uint32_t wId;
+    int iResult;
+} probe_cfg_t;
 
-static bool s_bModusInit;
-static uint32_t s_wMdiCalls;
-static uint32_t s_wBusinessCalls;
-static uint32_t s_wShellCalls;
-static uint32_t s_wErrorCalls;
+static int probe_Init(uintptr_t wObject, uintptr_t wConfig);
+
+MODUS_DECLARE_OBJECT(probe, Alive, .wId = 1U, .iResult = MODUS_SUCCESS);
+MODUS_DECLARE_OBJECT(probe, Failed, .wId = 2U, .iResult = MODUS_EIO);
+MODUS_DECLARE_OBJECT(probe, NoClock, .wId = 3U, .iResult = MODUS_SUCCESS);
+/* A legacy initializer may still return a positive failure code. */
+MODUS_DECLARE_OBJECT(probe, LateFail, .wId = 4U, .iResult = 7);
+MODUS_SHELL_CMD(probe, NULL, "startup probe");
+
+static unsigned s_wBoardInits;
+static unsigned s_wServices;
+static unsigned s_wBoardClocks;
+static unsigned s_wObjectInits;
+static unsigned s_wShellInits;
+static unsigned s_wPolls;
+static int s_iFirstError;
 static bool s_bFlashReady;
-static bool s_bCoroutineReady;
-static bool s_bListPrinted;
+static bool s_bStarted;
 
-#ifdef __NO_USE_LOG__
-#define MLOG(...) ((void)0)
-#define MLOGF(...) ((void)0)
-#else
-static const uint8_t MODUSVersion[] = MODUS_VERSION;
-static uint32_t s_wInfoCalls;
+#ifndef __NO_USE_LOG__
+uint8_t g_chGLogMask = MLOG_MASK_ALL;
+static unsigned s_wInfo;
+static unsigned s_wErrors;
+static char s_achExpected[80];
 
-/** @brief Only the invalid startup argument may log before board init.
- * @param pchLevel Severity. @return None. */
-static void _startup_Log(const char *pchLevel, ...)
+/** @brief Check board readiness at the banner. @param text Log fragment.
+ * @return None. */
+static void startup_Text(const char *text)
 {
-    if (pchLevel[0] == 'I') {
-        assert(s_wMdiCalls == 1U);
-        ++s_wInfoCalls;
-    } else {
-        assert(pchLevel[0] == 'E' && s_wMdiCalls == 0U);
+    if (strncmp(text, "[I]", 3U) == 0) {
+        assert(s_wBoardInits == 1U);
+        ++s_wInfo;
     }
 }
 
-/** @brief Check raw arguments before any host pointer formatting.
- * @param pchFormat Severity and format. @param wIndex Table offset.
- * @param pObject Failed object. @param nResult Callback code.
+/** @brief Check the binary version. @param data Version. @param count Bytes.
  * @return None. */
-static inline void _startup_Error(const char *pchFormat, unsigned wIndex,
-                                  const void *pObject, int nResult)
+static void startup_Bytes(const uint8_t *data, uint_fast16_t count)
 {
-    assert(strcmp(pchFormat, "[E] init[%u] obj=%p err=%d\r\n") == 0);
-    assert(s_wErrorCalls < 2U);
-    assert(wIndex == (s_wErrorCalls == 0U ? 2U : 4U));
-    assert((uintptr_t)pObject == s_ptStart[wIndex].wObjectAddr);
-    assert(nResult == (s_wErrorCalls == 0U ? MODUS_EIO : 7));
-    ++s_wErrorCalls;
+    const uint8_t version[] = MODUS_VERSION;
+    assert(s_wBoardInits == 1U && count == sizeof(version));
+    assert(memcmp(data, version, count) == 0);
 }
-#define MLOG(LEVEL, ...) _startup_Log(#LEVEL, __VA_ARGS__)
-#define MLOGF(LEVEL, ...) _startup_Error("[" #LEVEL "] " __VA_ARGS__)
+
+const i_trace_t TRACE = {
+    .ToString = {.String = startup_Text, .Bytes = startup_Bytes},
+};
+
+/** @brief Check each failure reports its owner and code.
+ * @param format Log format. @return None. */
+void util_debug_Printf(const char *format, ...)
+{
+    startup_Text(format);
+    if (strstr(format, "[E] init[") != NULL) {
+        char text[128] = {0};
+        va_list args;
+        va_start(args, format);
+        const int len = vsnprintf(text, sizeof(text), format, args);
+        va_end(args);
+        assert(len > 0 && (size_t)len < sizeof(text));
+        assert(s_achExpected[0] != '\0' && strstr(text, s_achExpected));
+        s_achExpected[0] = '\0';
+        ++s_wErrors;
+    }
+}
 #endif
 
-/** @brief Record board readiness. @return None. */
-static void mdi_Init(void)
+/** @brief Assert startup does not admit partial dispatch. @return None. */
+static void startup_ExpectBlocked(void)
 {
-    ++s_wMdiCalls;
+    modus_Run();
+    modus_Clock();
+    assert(s_wServices == 0U && s_wBoardClocks == 0U && s_wPolls == 0U);
 }
 
-/** @brief Verify that the board and version banner precede storage.
- * @param pFlash Optional default flash. @return None. */
-static void mstorage_SetDefaultFlash(void *pFlash)
+/** @brief Override the board hook before normal logging. @return None. */
+void mdi_Init(void)
 {
-    assert(s_wMdiCalls == 1U);
+    assert(s_wBoardInits == 0U && !s_bFlashReady);
+    ++s_wBoardInits;
+    startup_ExpectBlocked();
+}
+
+/** @brief Verify storage follows the board. @param flash Default memory.
+ * @return None. */
+void mstorage_SetDefaultFlash(void *flash)
+{
+    assert(s_wBoardInits == 1U && !s_bFlashReady && flash == NULL);
 #ifndef __NO_USE_LOG__
-    assert(s_wInfoCalls > 0U);
+    assert(s_wInfo != 0U);
 #endif
-    assert(pFlash == NULL);
     s_bFlashReady = true;
 }
 
-/** @brief Verify that failures do not prevent coroutine startup.
- * @return MODUS_SUCCESS. */
-static int mcoroutine_Init(void)
+/** @brief Count one board service per foreground pass. @return None. */
+void mdi_Service(void)
 {
-    assert(s_wBusinessCalls == 4U && s_wShellCalls == 1U);
-    assert(!s_bCoroutineReady);
-    s_bCoroutineReady = true;
+    assert(s_bStarted && s_wServices == s_wPolls);
+    ++s_wServices;
+}
+
+/** @brief Count board ticks independently of class ticks. @return None. */
+void mdi_Clock(void)
+{
+    assert(s_bStarted);
+    ++s_wBoardClocks;
+}
+
+/** @brief Verify the shell record. @param addr Descriptor. @param cfg Zero.
+ * @return MODUS_SUCCESS. */
+int mshell_RegisterCmd(uintptr_t addr, uintptr_t cfg)
+{
+    assert(s_bFlashReady && addr == (uintptr_t)&shell_cmd_probe && cfg == 0U);
+    ++s_wShellInits;
     return MODUS_SUCCESS;
 }
 
-/** @brief Verify that clock callbacks stay gated until the end.
- * @return None. */
-static void mbase_DebugListBase(void)
+/** @brief Check polling follows successful objects. @return None. */
+void mshell_Poll(void)
 {
-    assert(s_bCoroutineReady && !s_bListPrinted && !s_bModusInit);
-    s_bListPrinted = true;
+    assert(tAlive.wRuns == s_wServices && tNoClock.wRuns == s_wServices);
+    ++s_wPolls;
 }
 
-MODUS_SHELL_CMD(probe, NULL, "startup probe");
-
-/** @brief Accept the zero-config record emitted by MODUS_SHELL_CMD.
- * @param wAddr Shell descriptor. @param wUnused Unused config.
+/** @brief Check board service ordering. @param addr Parent.
  * @return MODUS_SUCCESS. */
-int mshell_RegisterCmd(uintptr_t wAddr, uintptr_t wUnused)
+static int probe_Run(uintptr_t addr)
 {
-    assert(wAddr == (uintptr_t)&shell_cmd_probe && wUnused == 0U);
-    assert(s_wBusinessCalls == 2U);
-    ++s_wShellCalls;
+    probe_t *self = (probe_t *)addr;
+    assert(self == &tAlive || self == &tNoClock);
+    assert(self->wRuns + 1U == s_wServices);
+    ++self->wRuns;
     return MODUS_SUCCESS;
 }
 
-static const int s_nResults[] = {MODUS_SUCCESS, MODUS_EIO, 7, MODUS_SUCCESS};
-
-/** @brief Check the object and configuration for every attempted init.
- * @param wObjectAddr Result storage. @param wConfigAddr Call ordinal.
- * @return The injected callback result. */
-static int _startup_BusinessInit(uintptr_t wObjectAddr, uintptr_t wConfigAddr)
+/** @brief Verify board clock ordering. @param addr Parent.
+ * @return MODUS_SUCCESS. */
+static int probe_Clock(uintptr_t addr)
 {
-    assert(s_bFlashReady && s_wBusinessCalls < 4U);
-    assert(wObjectAddr == (uintptr_t)&s_nResults[s_wBusinessCalls]);
-    assert(wConfigAddr == s_wBusinessCalls + 1U);
-    ++s_wBusinessCalls;
-    return *(const int *)wObjectAddr;
+    assert(addr == (uintptr_t)&tAlive);
+    assert(tAlive.wClocks + 1U == s_wBoardClocks);
+    ++tAlive.wClocks;
+    return MODUS_SUCCESS;
 }
 
-/* The runner extracts the unmodified function from modus.c. */
-#include "modus_init_under_test.h"
+/** @brief Fail before or after registration to verify rollback.
+ * @param wObject Parent. @param wConfig Read-only configuration.
+ * @return Injected status. */
+static int probe_Init(uintptr_t wObject, uintptr_t wConfig)
+{
+    static const modus_interface_t ops = { .Run = probe_Run,
+                                           .Clock = probe_Clock };
+    static const modus_interface_t runOnly = { .Run = probe_Run };
+    probe_t *self = (probe_t *)wObject;
+    const probe_cfg_t *cfg = (const probe_cfg_t *)wConfig;
+    const modus_base_cfg_t base = {
+        .wId = cfg->wId, .wParent = wObject,
+        .ptInterface = self == &tNoClock ? &runOnly : &ops,
+    };
+    assert(s_bFlashReady && !s_bStarted);
+    ++s_wObjectInits;
+    assert(mbase_CanRegister(&self->tBase, cfg->wId) == MODUS_SUCCESS);
+    if (self != &tFailed) {
+        assert(mbase_Init(&self->tBase, &base) == MODUS_SUCCESS);
+    }
+    startup_ExpectBlocked();
+    if (cfg->iResult != MODUS_SUCCESS) {
+        const int expected = self == &tLateFail ? MODUS_EFAIL : MODUS_EIO;
+        /* Link order does not have to match declaration order. */
+        if (s_iFirstError == MODUS_SUCCESS) {
+            s_iFirstError = expected;
+        }
+#ifndef __NO_USE_LOG__
+        assert(s_achExpected[0] == '\0');
+        const unsigned index = s_wObjectInits + s_wShellInits - 1U;
+        const int len = snprintf(s_achExpected, sizeof(s_achExpected),
+                                 "init[%u] obj=%p err=%d", index,
+                                 (void *)self, expected);
+        assert(len > 0 && (size_t)len < sizeof(s_achExpected));
+#endif
+    }
+    return cfg->iResult;
+}
 
-/** @brief Exercise a mixed table at startup. @return Zero on success. */
+/** @brief Run two full passes after partial startup. @return Zero. */
 int main(void)
 {
-    modus_t tModus = {NULL};
-    const modus_init_info_t tRecords[] = {
-        {_startup_BusinessInit, (uintptr_t)&s_nResults[0], 1U},
-        {NULL, 1U, 2U},
-        {_startup_BusinessInit, (uintptr_t)&s_nResults[1], 2U},
-        shell_init_probe,
-        {_startup_BusinessInit, (uintptr_t)&s_nResults[2], 3U},
-        {_startup_BusinessInit, (uintptr_t)&s_nResults[3], 4U},
-    };
-    s_ptStart = tRecords;
-    s_ptStop = tRecords + sizeof(tRecords) / sizeof(tRecords[0]);
-
-    modus_Init(NULL);
-    assert(s_wMdiCalls == 0U && !s_bModusInit);
-    modus_Init(&tModus);
-    assert(s_wMdiCalls == 1U && s_bListPrinted && s_bModusInit);
-#ifdef __NO_USE_LOG__
-    assert(s_wErrorCalls == 0U);
-#else
-    assert(s_wErrorCalls == 2U);
+    modus_t hw = {0};
+    modus_base_t late = {0};
+    startup_ExpectBlocked();
+    assert(modus_Init(NULL) == MODUS_EINVAL);
+    assert(s_wBoardInits == 0U);
+    startup_ExpectBlocked();
+    const int32_t status = modus_Init(&hw);
+    assert(status < 0 && status == s_iFirstError);
+    assert(s_wObjectInits == 4U && s_wShellInits == 1U);
+    assert(modus_Init(&hw) == MODUS_EBUSY && s_wBoardInits == 1U);
+    assert(mbase_CanRegister(&late, 5U) == MODUS_EBUSY);
+    assert(mbase_EventPost(2U, 1U) == MODUS_ENODEV);
+    assert(mbase_EventPost(4U, 1U) == MODUS_ENODEV);
+#ifndef __NO_USE_LOG__
+    assert(s_wErrors == 2U);
 #endif
+    s_bStarted = true;
+    for (unsigned pass = 1U; pass <= 2U; ++pass) {
+        modus_Run();
+        modus_Clock();
+        assert(s_wServices == pass && s_wPolls == pass);
+        assert(s_wBoardClocks == pass && tNoClock.wClocks == 0U);
+#if MODUS_CLASS_CLOCK_ENABLE
+        assert(tAlive.wClocks == pass);
+#else
+        assert(tAlive.wClocks == 0U);
+#endif
+    }
     return 0;
 }

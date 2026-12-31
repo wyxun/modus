@@ -1,48 +1,66 @@
-#ifndef __MODUS_H__
-#define __MODUS_H__
+/**
+ * @file modus.h
+ * @brief Static object declarations and the foreground dispatcher.
+ * @author Modus contributors
+ * @date 2026-12-31
+ */
+#ifndef MODUS_H
+#define MODUS_H
 
-// Include necessary libraries
 #include "mbase.h"
-#include "global_define.h"
+#include "mtime.h"
+#include "mpt.h"
 #include "mdebug/util_debug.h"
-#include "mcoroutine.h"
 #include "mlog.h"
-/* NOTE: mstorage.h is intentionally NOT included here.
- * Users who declare mstorage objects must include mstorage.h themselves. */
 
-#undef this
-#define this    (*ptThis)
+#ifdef __cplusplus
+extern "C" {
+#endif
 
+/** Optional default device for mstorage. The board retains ownership. */
 typedef struct {
-    /**
-     * @brief 默认 Flash 设备，供 mstorage 使用（可选）。
-     *
-     * 赋值 HW.ptAppFlash 后 modus_Init 内部自动绑定到所有 mstorage 实例。
-     * 若不使用 mstorage，保持 NULL 即可。
-     * 使用 void* 以避免对 mdi_flash_t 类型的强依赖——
-     * mstorage.c 内部负责转型。
-     */
     void *ptAppFlash;
 } modus_t;
 
-#define MODUS_DECLARE_OBJECT(object_type, object_name, ...)                     \
-    object_type##_cfg_t t##object_name##Cfg = { __VA_ARGS__ };                  \
-    object_type##_t t##object_name;                                             \
-    INIT_SECTION const modus_init_info_t init_info_##object_name = {            \
-        .pfcnInitFunc = (init_func_t)object_type##_Init,                        \
-        .wObjectAddr = (uintptr_t)&t##object_name,                              \
-        .wConfigAddr = (uintptr_t)&t##object_name##Cfg                          \
+/**
+ * @brief Define an independent object, immutable config and linker record.
+ * @param type Prefix of type_t, type_cfg_t and type_Init.
+ * @param name Unique identifier. The resulting object is named t##name.
+ * @param ... Designated initializers for type_cfg_t.
+ * @note Use once per name at file scope in a single C file.
+ */
+#define MODUS_DECLARE_OBJECT(type, name, ...)                              \
+    const type##_cfg_t t##name##Cfg = { __VA_ARGS__ };                     \
+    type##_t t##name;                                                      \
+    INIT_SECTION const modus_init_info_t init_info_##name = {              \
+        .pfcnInitFunc = type##_Init,                                       \
+        .wObjectAddr = (uintptr_t)&t##name,                                \
+        .wConfigAddr = (uintptr_t)&t##name##Cfg                            \
     };
 
-// Function prototypes
-void modus_Init(modus_t *ptModus);
-void modus_Clock(void);
+/**
+ * @brief Prepare board services, initialize objects and seal registration.
+ * @param ptModus Board dependencies, valid throughout this call.
+ * @return Zero on success, EINVAL for NULL, EBUSY on repeat or the first
+ *         startup error. Other successfully registered objects stay usable.
+ * @note Call once from the foreground before enabling event producers.
+ */
+modus_result_t modus_Init(modus_t *ptModus);
+
+/** @brief Run one cooperative pass. No effect before startup completes. */
 void modus_Run(void);
 
-/* Board-level MDI hooks. The core only defines the call boundary; each target
- * may provide strong implementations. */
+/** @brief Run optional board and class tick hooks, independent of mtime. */
+void modus_Clock(void);
+
+/* Board overrides. Define MODUS_EXTERNAL_MDI=1 if supplying all three
+ * when the linker cannot resolve weak definitions across object files. */
 void mdi_Init(void);
 void mdi_Service(void);
 void mdi_Clock(void);
 
-#endif  // __MODUS_H__
+#ifdef __cplusplus
+}
+#endif
+
+#endif

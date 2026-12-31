@@ -1,40 +1,17 @@
-# MODUS — Bare-metal Embedded Framework Build Include
-#
-# Usage in external project Makefile:
-#   MODUS_ROOT ?= lib/modus
-#   include $(MODUS_ROOT)/modus.mk
-#
-#   # Opt-in to needed modules (all default 0)
-#   MBLINFO_ENABLE   = 1
-#   MSTORAGE_ENABLE  = 1
-#
-#   C_SOURCES += $(MODUS_SRCS)
-#   C_INCLUDES += $(MODUS_INCLUDES)
-#   CFLAGS += $(MODUS_CFLAGS)
+# MODUS V0.7. Set options before including this file, then append
+# MODUS_SRCS, MODUS_INCLUDES and MODUS_CFLAGS to the board build.
+ifndef MODUS_ROOT
+MODUS_ROOT := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
+endif
 
-# ---------------------------------------------------------------------------
-# Enable/disable switches — conservative defaults (all OFF)
-# ---------------------------------------------------------------------------
+MSHELL_ENABLE             ?= 0
+MWAVEFORM_ENABLE          ?= 0
+MSTORAGE_ENABLE           ?= 0
+MODUS_USE_LOG             ?= 0
+MODUS_USE_ASSERT          ?= 0
+MODUS_HOST                ?= 0
+MODUS_CLASS_CLOCK_ENABLE  ?= 1
 
-# mshell + trace + SEGGER_RTT
-MSHELL_ENABLE    ?= 0
-
-# mwaveform + mwaveform_protocol
-MWAVEFORM_ENABLE ?= 0
-
-# mstorage
-MSTORAGE_ENABLE  ?= 0
-
-# mblinfo
-MBLINFO_ENABLE   ?= 0
-
-# MLOG / MLOGF macros
-MODUS_USE_LOG     ?= 0
-
-# MODUS_ASSERT macro
-MODUS_USE_ASSERT  ?= 0
-
-# ---------------------------------------------------------------------------
 # Size-tuning overrides (defaults; override with ?= or = in your Makefile)
 # ---------------------------------------------------------------------------
 MWAVEFORM_MAX_CHANNELS      ?= 16
@@ -48,100 +25,66 @@ MWAVEFORM_BATCH_FLUSH_MS    ?= 10
 MLOG_MASK_DEFAULT            ?= 0x1F
 
 # ---------------------------------------------------------------------------
-# MODUS_ROOT — path to this file's directory (auto-detected if not set)
-# ---------------------------------------------------------------------------
-MODUS_ROOT ?= $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
-
-# ---------------------------------------------------------------------------
-# Source files — core (always compiled)
-# ---------------------------------------------------------------------------
+# Static registration does not require mlist or a task scheduler.
 MODUS_SRCS_CORE = \
     $(MODUS_ROOT)/src/modus.c \
     $(MODUS_ROOT)/src/mbase.c \
-    $(MODUS_ROOT)/src/mcoroutine.c \
+    $(MODUS_ROOT)/src/mtime.c \
     $(MODUS_ROOT)/src/mlog.c \
-    $(MODUS_ROOT)/src/utilities/mlist.c \
     $(MODUS_ROOT)/src/utilities/mringbuf.c
 
-# ---------------------------------------------------------------------------
-# 默认启用 MODUS 内置的 perf_counter 移植
-# 若外部工程已自定义移植（如 posix_uart/template），需在 include 本文件前设置
-# MODUS_USE_DEFAULT_PERFC_PORT = 0
-MODUS_USE_DEFAULT_PERFC_PORT ?= 1
-
-# perf_counter 移植 + RISC-V bare-metal shim（独立于 debug 模块）
 MODUS_SRCS_ARCH =
-
-ifeq ($(MODUS_USE_DEFAULT_PERFC_PORT),1)
-MODUS_SRCS_ARCH += \
-    $(MODUS_ROOT)/src/arch/perfc_port.c \
-    $(MODUS_ROOT)/src/arch/riscv/riscv_shim.c
-endif
-
-# Source files — debug (mshell + trace + SEGGER_RTT)
-# ---------------------------------------------------------------------------
+MODUS_SRCS_ARCH_DEBUG =
 MODUS_SRCS_TRACE = \
     $(MODUS_ROOT)/src/mdebug/trace.c \
     $(MODUS_ROOT)/src/mdebug/trace_fmt.c \
-    $(MODUS_ROOT)/src/mdebug/util_debug.c \
-    $(MODUS_ROOT)/src/mdebug/segger_rtt/SEGGER_RTT.c
-
+    $(MODUS_ROOT)/src/mdebug/util_debug.c
 MODUS_SRCS_DEBUG = \
     $(MODUS_ROOT)/src/mdebug/mshell.c \
     $(MODUS_ROOT)/src/mdebug/mshell_parse.c \
     $(MODUS_SRCS_TRACE)
+MODUS_SRCS_WAVE = \
+    $(MODUS_ROOT)/src/mdebug/mwaveform.c \
+    $(MODUS_ROOT)/src/mdebug/mwaveform_protocol.c
+MODUS_SRCS_STORAGE = $(MODUS_ROOT)/src/mstorage.c
+MODUS_SRCS_RTT = $(MODUS_ROOT)/src/mdebug/segger_rtt/SEGGER_RTT.c
 
-MODUS_SRCS_ARCH += \
-    $(MODUS_ROOT)/src/arch/debug_transport.c
-
-# 架构调试模块 (mshell 命令 + fault handler)，依赖 MSHELL_ENABLE
-MODUS_SRCS_ARCH_DEBUG = \
+ifeq ($(MODUS_HOST),1)
+MODUS_CFLAGS += -DMSHELL_USE_RTT_DEFAULT=0 -DTRACE_USE_LIBC_PRINTF=1
+else
+# Supply libc and the compiler runtime matching the target ABI.
+MODUS_SRCS_ARCH_DEBUG += \
     $(MODUS_ROOT)/src/arch/riscv/mdebug_riscv.c \
     $(MODUS_ROOT)/src/arch/cortex-m/mdebug_cm.c \
     $(MODUS_ROOT)/src/arch/cortex-m/fault_cm.c
+ifneq ($(filter 1,$(MSHELL_ENABLE) $(MODUS_USE_LOG)),)
+MODUS_SRCS_ARCH += $(MODUS_ROOT)/src/arch/debug_transport.c
+endif
+endif
 
-MODUS_SRCS_DEBUG += $(MODUS_SRCS_ARCH_DEBUG)
-
-# ---------------------------------------------------------------------------
-# Source files — waveform
-# ---------------------------------------------------------------------------
-MODUS_SRCS_WAVEFORM = \
-    $(MODUS_ROOT)/src/mdebug/mwaveform.c \
-    $(MODUS_ROOT)/src/mdebug/mwaveform_protocol.c
-
-# ---------------------------------------------------------------------------
-# Source files — storage / blinfo
-# ---------------------------------------------------------------------------
-MODUS_SRCS_STORAGE = \
-    $(MODUS_ROOT)/src/mstorage.c
-
-MODUS_SRCS_BLINFO = \
-    $(MODUS_ROOT)/src/mblinfo.c
-
-# ---------------------------------------------------------------------------
-# Aggregate source list by switches
-# ---------------------------------------------------------------------------
 MODUS_SRCS = $(MODUS_SRCS_CORE) $(MODUS_SRCS_ARCH)
-
-ifneq ($(MSHELL_ENABLE),0)
+ifeq ($(MSHELL_ENABLE),1)
 MODUS_SRCS += $(MODUS_SRCS_DEBUG)
-else ifneq ($(MODUS_USE_LOG),0)
+# Architecture commands report through MLOG. Omit them if output is off.
+ifeq ($(MODUS_USE_LOG),1)
+MODUS_SRCS += $(MODUS_SRCS_ARCH_DEBUG)
+endif
+else ifeq ($(MODUS_USE_LOG),1)
 MODUS_SRCS += $(MODUS_SRCS_TRACE)
 endif
 
-ifneq ($(MWAVEFORM_ENABLE),0)
-MODUS_SRCS += $(MODUS_SRCS_WAVEFORM)
+# Waveform can be selected independently of shell and logging.
+ifeq ($(MWAVEFORM_ENABLE),1)
+MODUS_SRCS += $(MODUS_SRCS_WAVE) $(MODUS_SRCS_RTT)
+else ifeq ($(MODUS_HOST),0)
+ifneq ($(filter 1,$(MSHELL_ENABLE) $(MODUS_USE_LOG)),)
+MODUS_SRCS += $(MODUS_SRCS_RTT)
 endif
-
-ifneq ($(MSTORAGE_ENABLE),0)
+endif
+ifeq ($(MSTORAGE_ENABLE),1)
 MODUS_SRCS += $(MODUS_SRCS_STORAGE)
 endif
 
-ifneq ($(MBLINFO_ENABLE),0)
-MODUS_SRCS += $(MODUS_SRCS_BLINFO)
-endif
-
-# ---------------------------------------------------------------------------
 # Include paths (fixed)
 # ---------------------------------------------------------------------------
 MODUS_INCLUDES = \
@@ -153,21 +96,10 @@ MODUS_INCLUDES = \
     -I$(MODUS_ROOT)/src/arch/riscv
 
 # ---------------------------------------------------------------------------
-# Compile flags generated from switches
-# ---------------------------------------------------------------------------
-
-# Module enable flags (always emit as 0 or 1)
-ifneq ($(MSHELL_ENABLE),0)
-MODUS_CFLAGS += -DMSHELL_ENABLE=1
-else
-MODUS_CFLAGS += -DMSHELL_ENABLE=0
-endif
-
-ifneq ($(MWAVEFORM_ENABLE),0)
-MODUS_CFLAGS += -DMWAVEFORM_ENABLE=1
-else
-MODUS_CFLAGS += -DMWAVEFORM_ENABLE=0
-endif
+MODUS_CFLAGS += -DMSHELL_ENABLE=$(MSHELL_ENABLE) \
+                -DMWAVEFORM_ENABLE=$(MWAVEFORM_ENABLE) \
+                -DMSTORAGE_ENABLE=$(MSTORAGE_ENABLE) \
+                -DMODUS_CLASS_CLOCK_ENABLE=$(MODUS_CLASS_CLOCK_ENABLE)
 
 # Log / assert (0 = disabled via negative define)
 ifeq ($(MODUS_USE_LOG),0)

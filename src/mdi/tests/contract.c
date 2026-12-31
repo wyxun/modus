@@ -8,7 +8,9 @@
 #include <string.h>
 #include <stdint.h>
 #include "fixtures.h"
+#if defined(MDI_TEST_STM32)
 #include "mdi/i2c.h"
+#endif
 
 /* Test-owned fake registers, never used by the hardware binding. */
 volatile uint32_t test_a_in;
@@ -107,6 +109,11 @@ static void test_Io(void)
     assert(MDI_IO_Read(led) == 1U);
     test_a_in = 1UL << 6U;
     assert(MDI_IO_Read(led) == 0U);
+    test_a_in = 1U << 4U;
+    assert(MDI_IO_Read(input_only) == 1U);
+    MDI_IO_Write(output_only, 1U);
+    assert(test_a_out == (1U << 5U));
+#if defined(MDI_TEST_STM32)
     MDI_IO_Write(data, wValue++);
     assert(wValue == 6U);
     assert(test_a_out == ((1UL << 1U) | (1UL << 23U)));
@@ -127,6 +134,13 @@ static void test_Io(void)
     MDI_IO_WriteMasked(data, 0x5U, 0xAU);
     assert(test_a_out == (1UL << 17U));
     assert(test_b_out == (1UL << 18U));
+#else
+    test_a_out = 0xFAU;
+    MDI_IO_WriteMasked(data, 0xF5U, wValue++);
+    assert(wValue == 6U && test_a_out == 0xFFU);
+    MDI_IO_WriteMasked(data, 0x5U, 0U);
+    assert(test_a_out == 0xFAU);
+#endif
 }
 
 /** @brief Check compile-time IO mode capabilities exposed by a binding.
@@ -266,6 +280,7 @@ static void test_AdcDmaRecovery(void)
     assert(test_adc_consumed == 0U);
 }
 
+#if defined(MDI_TEST_STM32)
 /** @brief Check hardware-I2C timeout conversion and error precedence.
  * @return None.
  */
@@ -283,6 +298,8 @@ static void test_Stm32I2cContract(void)
     assert(mdi_stm32_i2c_wait(&tI2c, I2C_ISR_STOPF, 10U) ==
            MDI_IO_ERROR);
 }
+
+#endif
 
 /** @brief Check completion-flag ownership around a three-phase frame.
  * @return None.
@@ -326,9 +343,19 @@ static void test_FocCycle(void)
     test_adc[1] = 3U;
     assert(MDI_FOC_RunCycle(test_cycle, &tSample, &tDuty) == MDI_OK);
     assert(tSample.u == 1U && tSample.v == 2U && tSample.w == 3U);
+#if defined(MDI_TEST_STM32)
     assert(test_ccr[0] == 1063U && test_ccr[1] == 2125U &&
            test_ccr[2] == 3188U);
+#else
+    assert(test_ccr[0] == tDuty.u && test_ccr[1] == tDuty.v &&
+           test_ccr[2] == tDuty.w);
+#endif
     assert(test_timer.EGR == 1U);
+
+    test_sample_ready = 1U;
+    test_timer.EGR = 0U;
+    assert(MDI_FOC_RunCycle(test_cycle, &tSample, NULL) == MDI_INVALID);
+    assert(test_sample_ready == 0U && test_timer.EGR == 0U);
 
     {
         const MDI_PWM_Frame(variable) tTicks = {.u = 17U, .v = 29U,
@@ -367,6 +394,7 @@ static void test_Pwm(void)
     assert(test_ccr[3] == 77U);
 }
 
+#if defined(MDI_TEST_STM32)
 /** @brief Frequency changes update duty scaling and reject running changes.
  * @return None.
  */
@@ -440,6 +468,8 @@ static void test_PwmLifecycle(void)
     assert((test_timer.BDTR & 0x8000U) == 0U);
     assert(!MDI_PWM_IsEnabled(variable));
 }
+
+#endif
 
 /** @brief Check independent open-drain line operations for software I2C.
  * @return None.
@@ -539,12 +569,14 @@ int main(void)
     test_StableSample();
     test_AdcDmaMean();
     test_AdcDmaRecovery();
-    test_Stm32I2cContract();
     test_CompletedSample();
     test_FocCycle();
     test_Pwm();
+#if defined(MDI_TEST_STM32)
+    test_Stm32I2cContract();
     test_Frequency();
     test_PwmLifecycle();
+#endif
     test_SoftI2cEdges();
     test_SoftI2cTransfer();
     test_I2cRegisterDevice();

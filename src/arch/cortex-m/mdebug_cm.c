@@ -4,7 +4,8 @@
 #include <stdint.h>
 #include <stdbool.h>
 
-#if defined(__ARM_ARCH)
+#if defined(__ARM_ARCH_PROFILE) && (__ARM_ARCH_PROFILE == 'M') && \
+    !defined(__ARM_ARCH_6M__) && !defined(__ARM_ARCH_8M_BASE__)
 
 /*============================ INLINE ASM HELPERS ==============================*/
 
@@ -89,7 +90,7 @@ static void cmd_regs(const char *args)
 
 static void cmd_peek(const char *args)
 {
-    uintptr_t wAddr = 0U;
+    uint32_t wAddr = 0U;
     const char *p = args;
 
     if (mshell_ParseHex(&p, &wAddr) != MSHELL_PARSE_OK ||
@@ -107,7 +108,7 @@ static void cmd_peek(const char *args)
 
 static void cmd_poke(const char *args)
 {
-    uintptr_t wAddr = 0U;
+    uint32_t wAddr = 0U;
     uint32_t wVal = 0U;
     const char *p = args;
     if (mshell_ParseHex(&p, &wAddr) != MSHELL_PARSE_OK ||
@@ -117,7 +118,7 @@ static void cmd_poke(const char *args)
         return;
     }
 
-    *(volatile uint32_t *)wAddr = wVal;
+    *(volatile uint32_t *)(uintptr_t)wAddr = wVal;
     MLOGF(I, "@0x%08X <- 0x%08X\r\n", (unsigned)wAddr, (unsigned)wVal);
 }
 
@@ -208,4 +209,4 @@ MODUS_SHELL_CMD(poke,  cmd_poke,  "Write memory word: poke <hex_addr> <hex_val>"
 MODUS_SHELL_CMD(stack, cmd_stack, "Dump stack memory: stack [depth_words]");
 MODUS_SHELL_CMD(cfsr,  cmd_cfsr,  "Show fault status registers (CFSR/HFSR/MMAR/BFAR)");
 
-#endif /* defined(__ARM_ARCH) */
+#endif /* Cortex-M mainline debug registers */

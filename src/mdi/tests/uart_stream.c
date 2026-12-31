@@ -69,8 +69,10 @@ static void test_Receive(unsigned wInitial, unsigned wArrival,
     assert(wCount == 1U && s_tUart.bTxPending);
     MDI_UART_STREAM_IRQ(test_uart);
     assert(!MDI_STREAM_IsBusy(test_uart));
+    assert(MDI_STREAM_Available(test_uart) == wExpected);
     assert(MDI_STREAM_Read(test_uart, &chByte, 1U, &wCount) == eExpected);
     assert(wCount == wExpected);
+    assert(MDI_STREAM_Available(test_uart) == 0U);
     if (wExpected != 0U) {
         assert(chByte == '-');
     }

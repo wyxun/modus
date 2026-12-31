@@ -1,176 +1,126 @@
-#ifndef __MODUS_BASE_H__
-#define __MODUS_BASE_H__
+/**
+ * @file mbase.h
+ * @brief Startup registration, event flags and foreground Ring messages.
+ * @author Modus contributors
+ * @date 2026-12-31
+ */
+#ifndef MODUS_MBASE_H
+#define MODUS_MBASE_H
 
-// Include necessary libraries
 #include "global_define.h"
-#include "utilities/mlist.h"
+#include <stddef.h>
 
-// Define types
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/** Share one static const table per class. Only Clock is optional. */
 typedef struct {
     int (*Clock)(uintptr_t wObjectAddr);
     int (*Run)(uintptr_t wObjectAddr);
 } modus_interface_t;
 
-typedef struct{
+typedef struct {
     uint8_t *buffer;
     uint16_t hwReadIndex;
     uint16_t hwWriteIndex;
     uint16_t hwBufferSize;
 } object_ring_buffer_t;
 
-typedef struct {
-    uint8_t *pchMessage;
-    uint16_t hwLength;
-    uint16_t hwMaxSize;
-}message_t;
-
-typedef struct {
-    uint8_t *pchBuffer;
-    uint16_t hwSize;
-} share_mem_t;
-
-typedef struct {
-    uint8_t *pchMessage;
-    uint16_t hwLength;
-    uint16_t hwMaxSize;
-    mlist_item_t tListItem;
-} message_item_t;
-
+/** Borrowed during mbase_Init. Omit both Ring fields to disable messages. */
 typedef struct {
     uint32_t wId;
     uintptr_t wParent;
-    share_mem_t *ptShareMem;
-    
-    /* 新增的 RingBuffer 框架自动绑定参数 */
-    uint8_t  *pchRingBuffer;
-    uint16_t  hwRingSize;
-    
-    modus_interface_t FcnInterface;
+    uint8_t *pchRingBuffer;
+    uint16_t hwRingSize;
+    const modus_interface_t *ptInterface;
 } modus_base_cfg_t;
 
-typedef struct {
+/** Keep ID, links, parent and interface fixed after publication. */
+typedef struct modus_base_t {
     uint32_t wId;
-    volatile uint32_t wEvent; /* Writers must use the event operations. */
-    mlist_t tListMessage;
+    uint32_t wEvent; /**< Access flags through the event operations. */
     object_ring_buffer_t tRingBuffer;
-    modus_interface_t *pFcnInterface;
-    share_mem_t *ptShareMem;
+    const modus_interface_t *ptInterface;
     uintptr_t wParent;
-    mlist_item_t tListItem;
+    struct modus_base_t *ptNext;
 } modus_base_t;
 
-// Function prototypes
-/* Both scheduler callbacks and a parent are required. Registration is
- * one-shot (MODUS_EBUSY on reuse). Failed attempts do not publish a node. */
-int mbase_Init(modus_base_t *ptBase, modus_base_cfg_t *ptCfg);
-/* Finish registration before enabling concurrent producers. EventPost
- * may run in an ISR. EventPend atomically takes all flags and clears them.
- * Repeated posts of the same bit coalesce. */
-int mbase_EventPost(uint32_t wId, uint32_t wEvent);
-uint32_t mbase_EventPend(modus_base_t *ptBase);
-/* Queue operations (list and ring) require one serialized foreground
- * context. Event flags do not synchronize queue contents or indices.
- * Both post paths reject NULL payloads and zero lengths with MODUS_EINVAL.
- * Neither queues data nor signals a transition on rejection.
- * Keep a queued item unchanged until dequeued. Reposting returns MODUS_EBUSY.
- * Set hwMaxSize on both ends. MODUS_E2BIG leaves the message queued and
- * the destination unchanged. */
-int mbase_MessagePost(uint32_t wId, message_item_t *ptMsgItem)
-    __attribute__((deprecated("Use RingBuffer IPC instead")));
-int mbase_MessagePend(modus_base_t *ptBase, message_t *ptMsg)
-    __attribute__((deprecated("Use RingBuffer IPC instead")));
 /**
- * @brief Queue one complete message; existing messages are never overwritten.
- * @param wId Destination object ID.
- * @param pchMsgBuffer Payload copied before returning; source is not modified.
- * @param hwLength Nonzero payload length, excluding the internal 2-byte header.
- * @return SUCCESS if queued; EAGAIN if full; EMAX if too large; ENODEV if
- *         absent; ENXIO if storage is missing/too small; EINVAL for arguments;
- *         EIO for invalid indices or a missing owner.
- * @note Main-loop only, non-reentrant. No ISR or concurrent task access.
- * Storage needs payload length + 3 bytes (header plus one reserved slot).
- * Payload must not overlap ring storage. Errors preserve data and events.
+ * @brief Check before clearing the instance or initializing hardware.
+ * @param ptBase Object storage, which may be uninitialized.
+ * @param wId Proposed nonzero ID.
+ * @return MODUS_SUCCESS, MODUS_EINVAL for NULL or zero ID, MODUS_EBUSY
+ * for an existing address or sealed registry, MODUS_EEXIST for a used ID.
+ * @note Startup is serialized. This check does not reserve an ID.
  */
-int mbase_MessagePostToRing(uint32_t wId, uint8_t *pchMsgBuffer,
-                            uint16_t hwLength);
+int32_t mbase_CanRegister(const modus_base_t *ptBase, uint32_t wId);
+
 /**
- * @brief Receive exactly one complete message, stripping its length header.
+ * @brief Publish a ready object during startup. Failure changes nothing.
+ * @param ptBase Object storage. Keep the object, parent, interface and
+ * optional Ring storage alive for the remaining framework lifetime.
+ * @param ptCfg Temporary configuration. Ring size must be at least four
+ * bytes with storage or zero without storage.
+ * @return mbase_CanRegister status, MODUS_EAGAIN for a missing parent,
+ * MODUS_EINVAL for missing configuration, interface, Run or invalid Ring.
+ */
+int32_t mbase_Init(modus_base_t *ptBase, const modus_base_cfg_t *ptCfg);
+
+/** @brief Traverse in descending ID order. @return First object or NULL. */
+const modus_base_t *mbase_First(void);
+
+/** @brief Close registration before enabling concurrent producers.
+ * @return None. Repeated calls have no effect. */
+void mbase_Seal(void);
+
+/** @brief Log the registered IDs in dispatch order. @return None. */
+void mbase_DebugListBase(void);
+
+/**
+ * @brief Atomically merge flags. Repeated posts of one bit coalesce.
+ * @param wId Registered recipient. @param wEvent Nonzero mask.
+ * @return MODUS_SUCCESS, MODUS_EINVAL for zero ID or mask, MODUS_ENODEV
+ * for an unknown ID.
+ * @note ISR posts are allowed once startup registration is complete.
+ */
+int mbase_EventPost(uint32_t wId, uint32_t wEvent);
+
+/** @brief Atomically take and clear all pending flags.
+ * @param ptBase Recipient. @return Pending mask, or zero for NULL. */
+uint32_t mbase_EventPend(modus_base_t *ptBase);
+
+/**
+ * @brief Copy one complete message and post Modus_Event_Transition.
+ * @param wId Destination object ID.
+ * @param pchMsgBuffer Non-overlapping source, reusable after return.
+ * @param hwLength Nonzero payload length. Storage needs length + 3 bytes.
+ * @return MODUS_SUCCESS, MODUS_EAGAIN if full, MODUS_EMAX if too large,
+ * MODUS_ENODEV if absent, MODUS_ENXIO for missing or undersized storage,
+ * MODUS_EINVAL for arguments, MODUS_EIO for invalid cursors.
+ * @note One serialized foreground context only. No ISR or reentrant use.
+ * Failure preserves all data, cursors and flags.
+ */
+int mbase_MessagePostToRing(uint32_t wId, const uint8_t *pchMsgBuffer,
+                            uint16_t hwLength);
+
+/**
+ * @brief Receive the oldest complete message without clearing events.
  * @param ptBase Receiving object.
- * @param pchMsgBuffer Destination for the payload.
- * @param hwMaxSize Destination capacity in bytes.
- * @return Payload length, 0 if empty, EMAX if destination too small, EINVAL
- *         for arguments, ENXIO for missing or undersized storage,
- *         EIO for invalid indices or a corrupt front record.
- * Errors leave the queue and destination unchanged; EIO needs caller recovery.
- * @note Main-loop only. Too-small reads retain the message for a larger read.
- * Destination must not overlap ring storage. Poll even if events coalesce.
+ * @param pchMsgBuffer Destination outside the Ring storage.
+ * @param hwMaxSize Nonzero destination capacity in bytes.
+ * @return Payload length, zero if empty, MODUS_EMAX if too small,
+ * MODUS_EINVAL for arguments, MODUS_ENXIO for missing or undersized
+ * storage, MODUS_EIO for invalid cursors or a corrupt front record.
+ * @note Same foreground context as posting. Poll even if flags coalesce.
+ * Failure leaves the queue and destination unchanged. Retry with a larger
+ * buffer on MODUS_EMAX. A corrupt record requires caller recovery.
  */
 int mbase_MessagePendFromRing(modus_base_t *ptBase, uint8_t *pchMsgBuffer,
                               uint16_t hwMaxSize);
-share_mem_t* mbase_ShareMemRead(uint32_t wId)
-    __attribute__((deprecated("Use strong-typed DI pointer instead")));
-mlist_t* mbase_GetBaseList(void);
-void mbase_DebugListBase(void);
 
-// msg item macros
-#define MODUS_MSG_ITEM_DECLARE(OBJECT,NAME,SIZE)                                \
-        uint8_t ch##NAME##_Buffer[SIZE] = {0};                                  \
-        message_item_t t##NAME##item = {                                        \
-            .tListItem.wItemValue = OBJECT,                                     \
-            .pchMessage = ch##NAME##_Buffer,                                    \
-            .hwLength = 0,                                                      \
-            .hwMaxSize = SIZE                                                   \
-        };
-#define MODUS_MSG_ITEM_INITIALISE_LIST(NAME)                                    \
-    do{                                                                         \
-        mlist_ItemInit(&(t##NAME##item).tListItem);                             \
-        (t##NAME##item).tListItem.wItemValue = (t##NAME##item).hwLength;        \
-        (t##NAME##item).hwLength = 0;                                           \
-        (t##NAME##item).tListItem.pvOwner = &(t##NAME##item);                   \
-    }while(0)
+#ifdef __cplusplus
+}
+#endif
 
-#define MODUS_MSG_ITEM_GET_HANDLE(NAME) &(t##NAME##item)   
-
-#define MODUS_MSG_ITEM_UPDATE(NAME, MESSAGE, LENGTH)                            \
-    do{                                                                         \
-        if((t##NAME##item).hwMaxSize >= LENGTH)                                 \
-        {                                                                       \
-            memcpy((t##NAME##item).pchMessage, MESSAGE, LENGTH);                \
-            (t##NAME##item).hwLength = LENGTH;                                  \
-        }                                                                       \
-        else                                                                    \
-        {                                                                       \
-            (t##NAME##item).hwLength = 0;                                       \
-        }                                                                       \
-    }while(0)
-
-#define MODUS_MSG_ITEM_GET_BUFFER(NAME) (t##NAME##item).pchMessage
-#define MODUS_MSG_ITEM_GET_LENGTH(NAME) (t##NAME##item).hwLength        
-
-// msg macros
-#define MODUS_MSG_DECLARE(NAME,SIZE)                                            \
-        uint8_t ch##NAME##_Buffer[SIZE] = {0};                                  \
-        message_t t##NAME##Msg = {                                              \
-            .pchMessage = ch##NAME##_Buffer,                                    \
-            .hwLength = 0,                                                      \
-            .hwMaxSize = SIZE                                                   \
-        };
-#define MODUS_MSG_GET_HANDLE(NAME) &(t##NAME##Msg)   
-
-#define MODUS_MSG_UPDATE(NAME, MESSAGE, LENGTH)                                 \
-    do{                                                                         \
-        if((t##NAME##Msg).hwMaxSize >= LENGTH)                                  \
-        {                                                                       \
-            memcpy((t##NAME##Msg).pchMessage, MESSAGE, LENGTH);                 \
-            (t##NAME##Msg).hwLength = LENGTH;                                   \
-        }                                                                       \
-        else                                                                    \
-        {                                                                       \
-            (t##NAME##Msg).hwLength = 0;                                        \
-        }                                                                       \
-    }while(0)
-
-#define MODUS_MSG_GET_BUFFER(NAME) (t##NAME##Msg).pchMessage
-#define MODUS_MSG_GET_LENGTH(NAME) (t##NAME##Msg).hwLength
-
-#endif // __MODUS_BASE_H__
+#endif /* MODUS_MBASE_H */

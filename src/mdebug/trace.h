@@ -15,79 +15,21 @@
  *                                                                           *
  ****************************************************************************/
 
+/**
+ * @file    trace.h
+ * @brief   Typed trace output and C11 scalar or stream dispatch.
+ * @author  MODUS contributors
+ * @date    2026-12-31
+ */
+#ifndef MODUS_TRACE_H
+#define MODUS_TRACE_H
 
-#ifndef __PLOOC_EXAMPLE_TRACE_H__
-#define __PLOOC_EXAMPLE_TRACE_H__
-
-/*============================ INCLUDES ======================================*/
+#include <stddef.h>
 #include <stdint.h>
-#include <stdbool.h>
-#include "plooc.h"
 
-/*============================ MACROS ========================================*/
-
-#if     defined(__clang__)                                                      \
-    ||  defined(__IAR_SYSTEMS_ICC__)                                            \
-    ||  defined(__ARMCC_VERSION)
-
-#define __TRACE_TOSTRING_1(__OP1)                                               \
-            _Generic((__OP1),                                                   \
-                    const char *: TRACE.ToString.String,                        \
-                          char *: TRACE.ToString.String,                        \
-                        int8_t  : TRACE.ToString.Int8,                          \
-                        uint8_t : TRACE.ToString.UInt8,                         \
-                        int16_t : TRACE.ToString.Int16,                         \
-                        uint16_t: TRACE.ToString.UInt16,                        \
-                        int32_t : TRACE.ToString.Int32,                         \
-                        uint32_t: TRACE.ToString.UInt32,                        \
-                        float   : TRACE.ToString.Float,                         \
-                        double  : TRACE.ToString.Double                         \
-                    )(__OP1)
-                    
-#define __TRACE_TOSTRING_2(__OP1, __OP2)                                        \
-            _Generic((__OP1),                                                   \
-                     uint32_t * : TRACE.ToString.Words,                         \
-                     uint16_t * : TRACE.ToString.HWords,                        \
-                     uint8_t *  : TRACE.ToString.Bytes,                         \
-                      int32_t * : TRACE.ToString.Words,                         \
-                      int16_t * : TRACE.ToString.HWords,                        \
-                      int8_t *  : TRACE.ToString.Bytes                          \
-                    )((__OP1), (__OP2))
-
-#else /* for GCC */
-#define __TRACE_TOSTRING_1(__OP1)                                               \
-            _Generic((__OP1),                                                   \
-                    const char *: TRACE.ToString.String,                        \
-                          char *: TRACE.ToString.String,                        \
-                        int8_t  : TRACE.ToString.Int8,                          \
-                        uint8_t : TRACE.ToString.UInt8,                         \
-                        int16_t : TRACE.ToString.Int16,                         \
-                        uint16_t: TRACE.ToString.UInt16,                        \
-                        int32_t : TRACE.ToString.Int32,                         \
-                        int     : TRACE.ToString.Int32, /* for stupid gcc */    \
-                        uint32_t: TRACE.ToString.UInt32,                        \
-                        float   : TRACE.ToString.Float,                         \
-                        double  : TRACE.ToString.Double                         \
-                    )(__OP1)
-                    
-#define __TRACE_TOSTRING_2(__OP1, __OP2)                                        \
-            _Generic((__OP1),                                                   \
-                     uint32_t * : TRACE.ToString.Words,                         \
-                     uint16_t * : TRACE.ToString.HWords,                        \
-                     uint8_t *  : TRACE.ToString.Bytes,                         \
-                      int32_t * : TRACE.ToString.Words,                         \
-                      int *     : TRACE.ToString.Words, /* for stupid gcc */    \
-                      int16_t * : TRACE.ToString.HWords,                        \
-                      int8_t *  : TRACE.ToString.Bytes                          \
-                    )((__OP1), (__OP2))
+#ifdef __cplusplus
+extern "C" {
 #endif
-
-/*============================ MACROFIED FUNCTIONS ===========================*/
-
-#define TRACE_TOSTR(...)    __PLOOC_EVAL(   __TRACE_TOSTRING_,                  \
-                                            __VA_ARGS__)(__VA_ARGS__)
-
-/*============================ TYPES =========================================*/
 
 typedef int trace_low_level_io_write(uintptr_t pStream, uint_fast16_t hwSize);
 
@@ -95,31 +37,82 @@ typedef struct trace_cfg_t {
     trace_low_level_io_write *fnWriteIO;
 } trace_cfg_t;
 
-//! \name interface i_byte_queue_t
-//! @{
-def_interface(i_trace_t)
-    void (*Init)     (trace_cfg_t *ptCFG);
+/** Explicit methods are available in C99, C11 and C++. */
+typedef struct i_trace_t {
+    void (*Init)(trace_cfg_t *ptCFG);
     struct {
-        void (*Double)  (double dfValue);
-        void (*Float)   (float fValue);
-        void (*UInt32)  (uint32_t wValue);
-        void (*Int32)   (int32_t nValue);
-        void (*UInt16)  (uint16_t hwValue);
-        void (*Int16)   (int16_t iValue);
-        void (*UInt8)   (uint8_t chValue);
-        void (*Int8)    (int8_t cValue);
-        void (*String)  (const char * pchString);
-        void (*Buffer)  (const char * pchBuffer, uint_fast16_t hwSize);
-   
-        void (*Words)   (uint32_t *pwStream,  uint_fast16_t hwSize);
-        void (*HWords)  (uint16_t *phwStream, uint_fast16_t hwSize);
-        void (*Bytes)   (uint8_t  *pchStream, uint_fast16_t hwSize);
-    }ToString;
-end_def_interface(i_trace_t) /*do not remove this for forward compatibility */
-//! @}
+        void (*Double)(double value);
+        void (*Float)(float value);
+        void (*UInt32)(uint32_t value);
+        void (*Int32)(int32_t value);
+        void (*UInt16)(uint16_t value);
+        void (*Int16)(int16_t value);
+        void (*UInt8)(uint8_t value);
+        void (*Int8)(int8_t value);
+        void (*String)(const char *text);
+        void (*Buffer)(const char *data, uint_fast16_t size);
+        void (*Words)(const uint32_t *data, uint_fast16_t count);
+        void (*HWords)(const uint16_t *data, uint_fast16_t count);
+        void (*Bytes)(const uint8_t *data, uint_fast16_t count);
+    } ToString;
+} i_trace_t;
 
-/*============================ GLOBAL VARIABLES ==============================*/
 extern const i_trace_t TRACE;
-/*============================ PROTOTYPES ====================================*/
+
+#ifdef __cplusplus
+}
 #endif
-/* EOF */
+
+#if defined(__STDC_VERSION__) && (__STDC_VERSION__ >= 201112L) \
+    && !defined(__cplusplus)
+
+/* int32_t may alias int or long. Nested selectors avoid duplicate
+ * compatible types and still accept plain integer literals on both. */
+#define MODUS_TRACE_VALUE(value) \
+    _Generic((value), \
+        const char *: TRACE.ToString.String, \
+        char *: TRACE.ToString.String, \
+        int8_t: TRACE.ToString.Int8, \
+        uint8_t: TRACE.ToString.UInt8, \
+        int16_t: TRACE.ToString.Int16, \
+        uint16_t: TRACE.ToString.UInt16, \
+        int32_t: TRACE.ToString.Int32, \
+        uint32_t: TRACE.ToString.UInt32, \
+        float: TRACE.ToString.Float, \
+        double: TRACE.ToString.Double, \
+        default: _Generic((value), \
+            int: TRACE.ToString.Int32, \
+            unsigned int: TRACE.ToString.UInt32, \
+            default: (void)0))((value))
+
+/* A signed stream is displayed using its unsigned bit representation.
+ * The selector checks the element type before conversion via const void *. */
+#define MODUS_TRACE_STREAM(data, count) \
+    _Generic((data), \
+        int8_t *: TRACE.ToString.Bytes, \
+        const int8_t *: TRACE.ToString.Bytes, \
+        uint8_t *: TRACE.ToString.Bytes, \
+        const uint8_t *: TRACE.ToString.Bytes, \
+        int16_t *: TRACE.ToString.HWords, \
+        const int16_t *: TRACE.ToString.HWords, \
+        uint16_t *: TRACE.ToString.HWords, \
+        const uint16_t *: TRACE.ToString.HWords, \
+        int32_t *: TRACE.ToString.Words, \
+        const int32_t *: TRACE.ToString.Words, \
+        uint32_t *: TRACE.ToString.Words, \
+        const uint32_t *: TRACE.ToString.Words, \
+        default: _Generic((data), \
+            int *: TRACE.ToString.Words, \
+            const int *: TRACE.ToString.Words, \
+            unsigned int *: TRACE.ToString.Words, \
+            const unsigned int *: TRACE.ToString.Words, \
+            default: (void)0))((const void *)(data), (count))
+
+#define MODUS_TRACE_SELECT(first, second, emit, ...) emit
+/** Print one scalar/string, or a typed array and its element count. */
+#define TRACE_TOSTR(...) \
+    MODUS_TRACE_SELECT(__VA_ARGS__, MODUS_TRACE_STREAM, \
+                       MODUS_TRACE_VALUE, 0)(__VA_ARGS__)
+
+#endif
+#endif /* MODUS_TRACE_H */

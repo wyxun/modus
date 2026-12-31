@@ -4,7 +4,7 @@
  * @author Codex
  * @date 2026-09-18
  */
-#if defined(MDI_CODEGEN_FIXTURES)
+#if !defined(MDI_G431_INSTANCE)
 #include "fixtures.h"
 /** @brief Direct pin sampling. @return Physical input level. */
 uint32_t raw_input(void)
@@ -18,6 +18,7 @@ uint32_t mdi_input(void)
     return MDI_IO_Read(sensor_sda);
 }
 
+#if defined(MDI_TEST_STM32)
 /** @brief Direct split-port bus. @param wValue Data bits. @return None. */
 void raw_bus(uint32_t wValue)
 {
@@ -55,6 +56,78 @@ void mdi_bus_masked(uint32_t wMask, uint32_t wValue)
 {
     MDI_IO_WriteMasked(data, wMask, wValue);
 }
+
+#else
+/** @brief Write an active-low pin. @return None. */
+void raw_led(void)
+{
+    test_a_out = 1U << 22U;
+}
+
+/** @brief Write a logical LED. @return None. */
+void mdi_led(void)
+{
+    MDI_IO_Write(led, 1U);
+}
+
+/** @brief Read a shifted ADC field. @return Unscaled ADC code. */
+uint32_t raw_adc(void)
+{
+    return (test_adc[3] >> 8U) & 0xFFU;
+}
+
+/** @brief Read the same field through MDI. @return Unscaled ADC code. */
+uint32_t mdi_adc(void)
+{
+    return MDI_ADC_ReadFast(raw_adc);
+}
+
+/** @brief Read the raw counter. @return Raw ticks. */
+mdi_tick_t raw_tick(void)
+{
+    return test_raw_tick_counter;
+}
+
+/** @brief Read the counter through MDI. @return Raw ticks. */
+mdi_tick_t mdi_tick(void)
+{
+    return MDI_TICK_Now(test_raw_tick);
+}
+
+/** @brief Read and acknowledge one frame. @param ptFrame Output.
+ * @return Completion status. */
+mdi_status_t raw_sample(MDI_Sample_Frame(triggered_current) *ptFrame)
+{
+    if (ptFrame == NULL) { return MDI_INVALID; }
+    if (test_sample_ready == 0U) { return MDI_BUSY; }
+    ptFrame->u = test_adc[0] & 0xFFFFU;
+    ptFrame->v = test_adc[2] & 0xFFFFU;
+    ptFrame->w = test_adc[1] & 0xFFFFU;
+    test_sample_ready = 0U;
+    return MDI_OK;
+}
+
+/** @brief Consume a frame through MDI. @param ptFrame Output.
+ * @return Completion status. */
+mdi_status_t mdi_sample(MDI_Sample_Frame(triggered_current) *ptFrame)
+{
+    return MDI_Sample_ReadCompleted(triggered_current, ptFrame);
+}
+
+/** @brief Write compare registers. @param ptFrame Ticks. @return None. */
+void raw_pwm(const MDI_PWM_Frame(bridge) *ptFrame)
+{
+    test_ccr[0] = ptFrame->u;
+    test_ccr[1] = ptFrame->v;
+    test_ccr[2] = ptFrame->w;
+}
+
+/** @brief Stage via MDI. @param ptFrame Ticks. @return None. */
+void mdi_pwm(const MDI_PWM_Frame(bridge) *ptFrame)
+{
+    MDI_PWM_StageFast(bridge, ptFrame);
+}
+#endif
 
 /** @brief Direct low-clock/data edge. @param bOne Data bit. @return None. */
 void raw_edge(bool bOne)

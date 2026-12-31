@@ -17,11 +17,14 @@
 
 enum { ROUNDS = 100000 };
 
-typedef modus_base_cfg_t event_client_cfg_t;
+typedef struct {
+    uint32_t wId;
+    bool bNoClock;
+    bool bFail;
+} event_client_cfg_t;
+
 typedef struct {
     modus_base_t tBase;
-    share_mem_t tShared;
-    uint8_t chStatus;
     uint8_t chStorage[9];
     uint8_t chReceived[3];
     int nLength;
@@ -30,141 +33,123 @@ typedef struct {
     unsigned int wRunOrder;
 } event_client_t;
 
-/* Track actual registration order, which can differ from source order. */
-static struct {
-    event_client_t *ptFirst;
-    event_client_t *ptLast;
-    unsigned int wClocks;
-    unsigned int wRuns;
-} s_tTrace;
+static event_client_t *s_first;
+static unsigned s_wClocks;
+static unsigned s_wRuns;
+static unsigned s_wDuplicates;
+static unsigned s_wRejected;
+static unsigned s_wBoardTicks;
+static int s_iFirstError;
 
-extern const modus_init_info_t __start_init_infos[];
-extern const modus_init_info_t __stop_init_infos[];
+extern const uint8_t __start_init_infos[];
+extern const uint8_t __stop_init_infos[];
 
-/** @brief Register the fixture using the same linker records as the host.
- * @param wObject Client address. @param wCfg Persistent base configuration.
- * @return Registration status.
- * @note A tick while the registry is only partly populated must do nothing. */
-static int event_client_Init(uintptr_t wObject, uintptr_t wCfg)
+/** @brief Probe the order without relying on link order. */
+static int event_client_Clock(uintptr_t addr)
 {
-    event_client_t *ptThis = (event_client_t *)wObject;
-    event_client_cfg_t *ptCfg = (event_client_cfg_t *)wCfg;
-    assert(ptThis != NULL && ptCfg != NULL);
-    ptThis->tShared.pchBuffer = &ptThis->chStatus;
-    ptThis->tShared.hwSize = sizeof(ptThis->chStatus);
-    ptCfg->wParent = wObject;
-    ptCfg->ptShareMem = &ptThis->tShared;
-    ptCfg->pchRingBuffer = ptThis->chStorage;
-    ptCfg->hwRingSize = sizeof(ptThis->chStorage);
-    const int nStatus = mbase_Init(&ptThis->tBase, ptCfg);
-    assert(nStatus == MODUS_SUCCESS);
-    if (ptCfg->wId == 1U) {
-        if (s_tTrace.ptFirst == NULL) {
-            s_tTrace.ptFirst = ptThis;
+    event_client_t *self = (event_client_t *)addr;
+    self->wClockOrder = ++s_wClocks;
+    if (self->tBase.wId == 3U) {
+        return mbase_EventPost(1U, Modus_Event01);
+    }
+    return MODUS_SUCCESS;
+}
+
+/** @brief Drain only one message per pass even if two posts coalesced. */
+static int event_client_Run(uintptr_t addr)
+{
+    event_client_t *self = (event_client_t *)addr;
+    self->wRunOrder = ++s_wRuns;
+    self->wEvents = mbase_EventPend(&self->tBase);
+    self->nLength = mbase_MessagePendFromRing(
+        &self->tBase, self->chReceived, sizeof(self->chReceived));
+    assert(self->nLength >= 0);
+    return MODUS_SUCCESS;
+}
+
+/** @brief Independent board hooks still run with class Clock stripped. */
+void mdi_Init(void) {}
+void mdi_Service(void) {}
+void mdi_Clock(void) { ++s_wBoardTicks; }
+
+/** @brief Register an instance or deliberately fail after publication. */
+static int event_client_Init(uintptr_t addr, uintptr_t config)
+{
+    static const modus_interface_t full = {
+        .Run = event_client_Run, .Clock = event_client_Clock,
+    };
+    static const modus_interface_t runOnly = {.Run = event_client_Run};
+    event_client_t *self = (event_client_t *)addr;
+    const event_client_cfg_t *cfg = (const event_client_cfg_t *)config;
+    const modus_base_cfg_t base = {
+        .wId = cfg->wId,
+        .wParent = addr,
+        .pchRingBuffer = self->chStorage,
+        .hwRingSize = sizeof(self->chStorage),
+        .ptInterface = cfg->bNoClock ? &runOnly : &full,
+    };
+    int rc = mbase_CanRegister(&self->tBase, cfg->wId);
+    if (rc == MODUS_EEXIST) {
+        assert(cfg->wId == 1U && s_first != NULL);
+        ++s_wDuplicates;
+    } else {
+        assert(rc == 0 && mbase_Init(&self->tBase, &base) == 0);
+        assert(mbase_CanRegister(&self->tBase, cfg->wId) == MODUS_EBUSY);
+        if (cfg->wId == 1U) {
+            s_first = self;
         }
-        s_tTrace.ptLast = ptThis;
+        if (cfg->bFail) {
+            rc = MODUS_EIO;
+            ++s_wRejected;
+        }
     }
+    if (rc < 0 && s_iFirstError == 0) {
+        s_iFirstError = rc;
+    }
+    modus_Run();
     modus_Clock();
-    assert(s_tTrace.wClocks == 0U);
-    return nStatus;
+    assert(s_wRuns == 0U && s_wBoardTicks == 0U);
+    return rc;
 }
 
-/** @brief Post a flag from the higher-ID clock, never touch queues.
- * @param wObject Scheduled client. @return Producer status. */
-static int _event_client_Clock(uintptr_t wObject)
-{
-    event_client_t *ptThis = (event_client_t *)wObject;
-    ++s_tTrace.wClocks;
-    ptThis->wClockOrder = s_tTrace.wClocks;
-    if (ptThis->tBase.wId == 2U) {
-        const int nStatus = mbase_EventPost(1U, Modus_Event01);
-        assert(nStatus == MODUS_SUCCESS);
-        return nStatus;
-    }
-    return MODUS_SUCCESS;
-}
+MODUS_DECLARE_OBJECT(event_client, Alpha, .wId = 1U)
+MODUS_DECLARE_OBJECT(event_client, Slow, .wId = 2U, .bNoClock = true)
+MODUS_DECLARE_OBJECT(event_client, Producer, .wId = 3U)
+MODUS_DECLARE_OBJECT(event_client, Beta, .wId = 1U)
+MODUS_DECLARE_OBJECT(event_client, Broken, .wId = 4U, .bFail = true)
 
-/** @brief Consume one record per foreground pass even without a fresh flag.
- * @param wObject Scheduled client. @return Status for a valid queue. */
-static int _event_client_Run(uintptr_t wObject)
+/** @brief Confirm order, ID routing, isolation and independent draining. */
+static void _mbase_test_Delivery(event_client_t *first)
 {
-    event_client_t *ptThis = (event_client_t *)wObject;
-    ++s_tTrace.wRuns;
-    ptThis->wRunOrder = s_tTrace.wRuns;
-    ptThis->wEvents = mbase_EventPend(&ptThis->tBase);
-    ptThis->nLength = mbase_MessagePendFromRing(
-        &ptThis->tBase, ptThis->chReceived, sizeof(ptThis->chReceived));
-    assert(ptThis->nLength >= 0);
-    return MODUS_SUCCESS;
-}
-
-MODUS_DECLARE_OBJECT(event_client, Alpha,
-    .wId = 1U,
-    .FcnInterface = {.Run = _event_client_Run, .Clock = _event_client_Clock},
-)
-MODUS_DECLARE_OBJECT(event_client, Producer,
-    .wId = 2U,
-    .FcnInterface = {.Run = _event_client_Run, .Clock = _event_client_Clock},
-)
-MODUS_DECLARE_OBJECT(event_client, Beta,
-    .wId = 1U,
-    .FcnInterface = {.Run = _event_client_Run, .Clock = _event_client_Clock},
-)
-
-/** @brief Check merged notifications, ID routing and independent draining.
- * @param ptFirst Earlier client. @param ptLast Later client. @return None. */
-static void _mbase_test_Delivery(event_client_t *ptFirst,
-                                 event_client_t *ptLast)
-{
-    uint8_t chData[] = {0x31U, 0U, 0x33U};
     const uint8_t chFirst[] = {0x31U, 0U, 0x33U};
-    const uint8_t chSecond[] = {0x42U, 0U, 0x33U};
-    MODUS_MSG_ITEM_DECLARE(1U, Legacy, 3U)
-    MODUS_MSG_ITEM_INITIALISE_LIST(Legacy);
-    MODUS_MSG_ITEM_UPDATE(Legacy, chData, sizeof(chData));
-    MODUS_MSG_DECLARE(Output, 3U)
-    message_t *ptRx = MODUS_MSG_GET_HANDLE(Output);
-
+    uint8_t second = 0x42U;
     modus_Clock();
-    modus_Clock();
-    assert(s_tTrace.wClocks == 6U);
-    assert(tProducer.wClockOrder == 4U);
-    assert(ptLast->wClockOrder == 5U && ptFirst->wClockOrder == 6U);
-    const uint32_t wFlags = Modus_Event29 | Modus_Event_Timeout;
-    assert(mbase_EventPost(1U, wFlags) == MODUS_SUCCESS);
-    assert(mbase_EventPost(1U, Modus_Event29) == MODUS_SUCCESS);
-    assert(mbase_EventPost(2U, Modus_Event00) == MODUS_SUCCESS);
-    assert(mbase_MessagePostToRing(1U, chData, 3U) == MODUS_SUCCESS);
-    chData[0] = 0x42U;
-    assert(mbase_MessagePostToRing(1U, chData, 1U) == MODUS_SUCCESS);
-    (void)memset(chData, 0, sizeof(chData));
-    assert(mbase_MessagePost(1U, MODUS_MSG_ITEM_GET_HANDLE(Legacy)) == 0);
-    assert(mbase_ShareMemRead(1U) == &ptLast->tShared);
-    ptLast->chStatus = 0x7EU;
-    event_client_cfg_t *ptCfg = (ptLast == &tAlpha) ? &tAlphaCfg : &tBetaCfg;
-    assert(mbase_Init(&ptLast->tBase, ptCfg) == MODUS_EBUSY);
-    assert(ptLast->chStatus == 0x7EU);
-    assert(mbase_GetBaseList()->wNumberOfItems == 3U);
-
+    assert(s_wBoardTicks == 1U);
+#if MODUS_CLASS_CLOCK_ENABLE
+    assert(s_wClocks == 2U && tProducer.wClockOrder == 1U);
+    assert(first->wClockOrder == 2U);
+    const uint32_t clockEvent = Modus_Event01;
+#else
+    assert(s_wClocks == 0U);
+    const uint32_t clockEvent = 0U;
+#endif
+    assert(tSlow.wClockOrder == 0U);
+    assert(mbase_EventPost(1U, Modus_Event29 | Modus_Event_Timeout) == 0);
+    assert(mbase_EventPost(1U, Modus_Event29) == 0);
+    assert(mbase_EventPost(2U, Modus_Event00) == 0);
+    assert(mbase_MessagePostToRing(1U, chFirst, 3U) == 0);
+    assert(mbase_MessagePostToRing(1U, &second, 1U) == 0);
+    second = 0U;
     modus_Run();
-    assert(s_tTrace.wRuns == 3U);
-    assert(tProducer.wRunOrder == 1U && tProducer.wEvents == Modus_Event00);
-    assert(ptLast->wRunOrder == 2U && ptFirst->wRunOrder == 3U);
-    assert(ptFirst->wEvents == 0U && ptFirst->nLength == 0);
-    assert(ptLast->wEvents == UINT32_C(0xE0000002));
-    assert(ptLast->nLength == 3);
-    assert(memcmp(ptLast->chReceived, chFirst, sizeof(chFirst)) == 0);
-    assert(mbase_MessagePend(&ptFirst->tBase, ptRx) == MODUS_ENODEV);
-    assert(mbase_MessagePend(&ptLast->tBase, ptRx) == 3);
-    assert(memcmp(ptRx->pchMessage, chFirst, sizeof(chFirst)) == 0);
-
+    assert(s_wRuns == 3U && tProducer.wRunOrder == 1U);
+    assert(tSlow.wRunOrder == 2U && first->wRunOrder == 3U);
+    assert(tSlow.wEvents == Modus_Event00 && tSlow.nLength == 0);
+    assert(first->wEvents == (UINT32_C(0xE0000000) | clockEvent));
+    assert(first->nLength == 3);
+    assert(memcmp(first->chReceived, chFirst, sizeof(chFirst)) == 0);
     modus_Run();
-    assert(ptLast->wEvents == 0U && ptLast->nLength == 1);
-    assert(memcmp(ptLast->chReceived, chSecond, sizeof(chSecond)) == 0);
-    assert(tProducer.wEvents == 0U);
-    modus_Run();
-    assert(ptLast->wEvents == 0U && ptLast->nLength == 0);
-    assert(memcmp(ptLast->chReceived, chSecond, sizeof(chSecond)) == 0);
+    assert(s_wRuns == 6U && first->nLength == 1);
+    assert(first->wEvents == 0U && first->chReceived[0] == 0x42U);
 }
 
 /** @brief Reject bad posts without disturbing an already pending bit.
@@ -232,23 +217,28 @@ static void _mbase_test_Race(modus_base_t *ptBase)
                   ROUNDS - wLatePosts, wLatePosts) >= 0);
 }
 
-/** @brief Enter production startup with an empty registry.
- * @return Zero when all checks pass. */
+/** @brief Enter actual startup with an empty registry. */
 int main(void)
 {
-    modus_t tModus = {.ptAppFlash = NULL};
-    const uintptr_t wSpan =
+    modus_t hw = {0};
+    const uintptr_t span =
         (uintptr_t)__stop_init_infos - (uintptr_t)__start_init_infos;
-    assert(wSpan == 3U * sizeof(modus_init_info_t));
-    assert(mbase_GetBaseList()->wNumberOfItems == 0U);
-    modus_Init(&tModus);
-    assert(mbase_GetBaseList()->wNumberOfItems == 3U);
-    assert(s_tTrace.ptFirst != NULL && s_tTrace.ptLast != NULL);
-    assert(s_tTrace.ptFirst != s_tTrace.ptLast);
-    _mbase_test_Delivery(s_tTrace.ptFirst, s_tTrace.ptLast);
-    _mbase_test_Reject(&s_tTrace.ptLast->tBase);
-    _mbase_test_Race(&s_tTrace.ptLast->tBase);
-    assert(puts("PASS startup, duplicate IDs, notifications and event race")
-           >= 0);
+    assert(span == 5U * sizeof(modus_init_info_t));
+    assert(mbase_First() == NULL);
+    const int rc = modus_Init(&hw);
+    assert(rc == s_iFirstError && rc < 0);
+    assert(s_wDuplicates == 1U && s_wRejected == 1U);
+    assert(s_first == &tAlpha || s_first == &tBeta);
+    assert(mbase_First() == &tProducer.tBase);
+    assert(tProducer.tBase.ptNext == &tSlow.tBase);
+    assert(tSlow.tBase.ptNext == &s_first->tBase);
+    assert(s_first->tBase.ptNext == NULL);
+    assert(mbase_EventPost(4U, Modus_Event01) == MODUS_ENODEV);
+    assert(modus_Init(&hw) == MODUS_EBUSY);
+    assert(mbase_CanRegister(&tBroken.tBase, 4U) == MODUS_EBUSY);
+    _mbase_test_Delivery(s_first);
+    _mbase_test_Reject(&s_first->tBase);
+    _mbase_test_Race(&s_first->tBase);
+    assert(puts("PASS startup, rollback, routing, clock and event race") >= 0);
     return 0;
 }

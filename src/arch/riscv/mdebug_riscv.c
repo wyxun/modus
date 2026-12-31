@@ -133,7 +133,7 @@ static void cmd_regs(const char *args)
 
 static void cmd_peek(const char *args)
 {
-    uintptr_t wAddr = 0U;
+    uint32_t wAddr = 0U;
     const char *p = args;
 
     if (mshell_ParseHex(&p, &wAddr) != MSHELL_PARSE_OK ||
@@ -151,7 +151,7 @@ static void cmd_peek(const char *args)
 
 static void cmd_poke(const char *args)
 {
-    uintptr_t wAddr = 0U;
+    uint32_t wAddr = 0U;
     uint32_t wVal = 0U;
     const char *p = args;
     if (mshell_ParseHex(&p, &wAddr) != MSHELL_PARSE_OK ||
@@ -161,7 +161,7 @@ static void cmd_poke(const char *args)
         return;
     }
 
-    *(volatile uint32_t *)wAddr = wVal;
+    *(volatile uint32_t *)(uintptr_t)wAddr = wVal;
     MLOGF(I, "@0x%08X <- 0x%08X\r\n", (unsigned)wAddr, (unsigned)wVal);
 }
 

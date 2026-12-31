@@ -35,6 +35,7 @@
 */
 
 #include "SEGGER_RTT.h"
+#include <limits.h>
 #include <string.h>
 
 
@@ -109,7 +110,6 @@ void SEGGER_RTT_Init(void) {
 *    control block which is then read by the host.
 */
 unsigned SEGGER_RTT_Write(unsigned BufferIndex, const void* pBuffer, unsigned NumBytes) {
-  unsigned              Status;
   unsigned              RdOff;
   unsigned              WrOff;
   unsigned              Rem;
@@ -132,6 +132,10 @@ unsigned SEGGER_RTT_Write(unsigned BufferIndex, const void* pBuffer, unsigned Nu
   pWrOff = &pRing->WrOff;
   WrOff  = *pWrOff;
   RdOff  = pRing->RdOff;
+  if (pBuffer == NULL || pRing->pBuffer == NULL ||
+      WrOff >= pRing->SizeOfBuffer || RdOff >= pRing->SizeOfBuffer) {
+    return 0u;
+  }
   //
   // Check if we can copy the data
   //
@@ -141,15 +145,14 @@ unsigned SEGGER_RTT_Write(unsigned BufferIndex, const void* pBuffer, unsigned Nu
   } else {
     Rem = pRing->SizeOfBuffer - (WrOff - RdOff + 1u);
   }
-  
+
   if (Rem < NumBytes) {
-     if (pRing->Flags == SEGGER_RTT_MODE_NO_BLOCK_SKIP) {
-         return 0;
-     }
-     if (pRing->Flags == SEGGER_RTT_MODE_NO_BLOCK_TRIM) {
-         NumBytes = Rem;
-     }
-     // For BLOCK mode, we would loop here. Omitted for simplicity/deadlock prevention in minimal impl.
+    // This minimal transport never waits for a debugger to free space.
+    if ((pRing->Flags & SEGGER_RTT_MODE_MASK) !=
+        SEGGER_RTT_MODE_NO_BLOCK_TRIM) {
+      return 0u;
+    }
+    NumBytes = Rem;
   }
 
   //
@@ -207,7 +210,7 @@ unsigned SEGGER_RTT_Write(unsigned BufferIndex, const void* pBuffer, unsigned Nu
               WrOff += NumBytesToWrite;
           }
       }
-      *pWrOff = WrOff;
+      *pWrOff = (WrOff == pRing->SizeOfBuffer) ? 0u : WrOff;
   }
   return NumBytes;
 }
@@ -221,10 +224,12 @@ unsigned SEGGER_RTT_Write(unsigned BufferIndex, const void* pBuffer, unsigned Nu
 *    control block which is then read by the host.
 */
 unsigned SEGGER_RTT_WriteString(unsigned BufferIndex, const char* s) {
-  unsigned Len;
+  const size_t Len = (s == NULL) ? 0u : strlen(s);
 
-  Len = strlen(s);
-  return SEGGER_RTT_Write(BufferIndex, s, Len);
+  if (Len > UINT_MAX) {
+    return 0u;
+  }
+  return SEGGER_RTT_Write(BufferIndex, s, (unsigned)Len);
 }
 
 
@@ -267,8 +272,10 @@ unsigned SEGGER_RTT_Read(unsigned BufferIndex, void* pBuffer, unsigned BufferSiz
   WrOff = pRing->WrOff;
   NumBytesRead = 0;
 
-  if (RdOff == WrOff) {
-    return 0;
+  if (RdOff == WrOff || BufferSize == 0u || pBuffer == NULL ||
+      pRing->pBuffer == NULL || RdOff >= pRing->SizeOfBuffer ||
+      WrOff >= pRing->SizeOfBuffer) {
+    return 0u;
   }
 
   if (RdOff < WrOff) {

@@ -15,316 +15,277 @@
  *                                                                           *
  ****************************************************************************/
 
-/*============================ INCLUDES ======================================*/
+/**
+ * @file    trace.c
+ * @brief   Typed trace output for hosts and embedded transports.
+ * @author  MODUS contributors
+ * @date    2026-12-31
+ */
 #include "trace.h"
-#include <string.h>
-#include <stdint.h>
 
-/*============================ PLATFORM DETECTION ============================*/
 #ifndef TRACE_USE_LIBC_PRINTF
-#   if defined(_MSC_VER) || defined(_WIN32) || defined(__linux__) || defined(__APPLE__)
-#       define TRACE_USE_LIBC_PRINTF    1
+#   if defined(_MSC_VER) || defined(_WIN32) || defined(__linux__) \
+        || defined(__APPLE__)
+#       define TRACE_USE_LIBC_PRINTF 1
 #   else
-#       define TRACE_USE_LIBC_PRINTF    0
+#       define TRACE_USE_LIBC_PRINTF 0
 #   endif
 #endif
 
 #if TRACE_USE_LIBC_PRINTF
+#   include <inttypes.h>
 #   include <stdio.h>
+#   include <string.h>
+#   ifndef TRACE_DISPLAY_WIDTH
+#       define TRACE_DISPLAY_WIDTH 16U
+#   endif
 #else
 #   include "trace_fmt.h"
+#   ifdef MODUS_CFG_USER_CONFIG_INCLUSION
+#       include MODUS_CFG_USER_CONFIG_INCLUSION
+#   endif
+/* A custom string-only transport must receive text fragments too. */
 #   ifndef TRACE_MCU_WRITE_STRING
-#       error "MCU mode requires TRACE_MCU_WRITE_STRING(str) macro, e.g. -DTRACE_MCU_WRITE_STRING(s)=SEGGER_RTT_WriteString(0,s)"
+#       include "segger_rtt/SEGGER_RTT.h"
+#       define TRACE_MCU_WRITE_STRING(s) \
+            ((void)SEGGER_RTT_WriteString(0U, (s)))
+#       ifndef TRACE_MCU_WRITE_BUFFER
+#           define TRACE_MCU_WRITE_BUFFER(p, n) \
+                ((void)SEGGER_RTT_Write(0U, (p), (unsigned)(n)))
+#       endif
 #   endif
 #endif
 
-/*============================ MACROS ========================================*/
-#ifndef TRACE_DISPLAY_WIDTH
-#   define TRACE_DISPLAY_WIDTH          16
-#endif
-
-#undef this
-#define this        (*ptThis)
-
-/*============================ MACROFIED FUNCTIONS ===========================*/
-#ifndef ASSERT
-#   define ASSERT(...)
-#endif
-
-/*============================ HELPER MACROS =================================*/
-#if TRACE_USE_LIBC_PRINTF
-#   define TRACE_OUTPUT(buf)            printf("%s", (buf))
-#   define TRACE_OUTPUT_CHAR(c)         printf("%c", (c))
-#else
-#   define TRACE_OUTPUT(buf)            TRACE_MCU_WRITE_STRING(buf)
-#   define TRACE_OUTPUT_CHAR(c)         do {                                    \
-        char __chTmp[2] = {(c), '\0'};                                          \
-        TRACE_MCU_WRITE_STRING(__chTmp);                                        \
-    } while(0)
-#endif
-
-/*============================ TYPES =========================================*/
-/*============================ LOCAL VARIABLES ===============================*/
-/*============================ PROTOTYPES ====================================*/
-static void __trace_init(trace_cfg_t *ptCFG);
-static void __trace_string(const char * pchString);
-static void __trace_buffer(const char * pchBuffer, uint_fast16_t hwSize);
-static void __trace_uint32_to_string(uint32_t);
-static void __trace_int32_to_string(int32_t);
-static void __trace_uint16_to_string(uint16_t);
-static void __trace_int16_to_string(int16_t);
-static void __trace_uint8_to_string(uint8_t);
-static void __trace_int8_to_string(int8_t);
-static void __trace_float_to_string(float fValue);
-static void __trace_double_to_string(double fValue);
-static void __trace_byte_stream(uint8_t *, uint_fast16_t);
-static void __trace_hword_stream(uint16_t *, uint_fast16_t);
-static void __trace_word_stream(uint32_t *, uint_fast16_t);
-
-/*============================ GLOBAL VARIABLES ==============================*/
-const i_trace_t TRACE = {
-    .Init =             &__trace_init,
-    .ToString = {
-        .String =       &__trace_string,
-        .Buffer =       &__trace_buffer,
-        .UInt32 =       &__trace_uint32_to_string,
-        .Int32 =        &__trace_int32_to_string,
-        .UInt16 =       &__trace_uint16_to_string,
-        .Int16 =        &__trace_int16_to_string,
-        .UInt8 =        &__trace_uint8_to_string,
-        .Int8 =         &__trace_int8_to_string,
-        .Float =        &__trace_float_to_string,
-        .Double =       &__trace_double_to_string,
-        .Bytes =        &__trace_byte_stream,
-        .HWords =       &__trace_hword_stream,
-        .Words =        &__trace_word_stream,
-    },
-};
-
-/*============================ IMPLEMENTATION ================================*/
-
-static void __trace_init(trace_cfg_t *ptCFG)
+/**
+ * @brief Retain the initialization slot for statically bound transports.
+ * @param config Reserved.
+ */
+static void trace_Init(trace_cfg_t *config)
 {
-    (void)ptCFG;
+    (void)config;
 }
 
-static void __trace_buffer(const char *pchBuffer, uint_fast16_t hwSize)
+/**
+ * @brief Write a NUL-terminated string.
+ * @param text Input string.
+ */
+static void trace_String(const char *text)
 {
-    if (NULL == pchBuffer || 0 == hwSize) {
+#if TRACE_USE_LIBC_PRINTF
+    (void)fputs(text, stdout);
+#else
+    TRACE_MCU_WRITE_STRING(text);
+#endif
+}
+
+/**
+ * @brief Write a text fragment without requiring a terminator.
+ * @param data Start of the fragment.
+ * @param size Number of characters.
+ */
+static void trace_Buffer(const char *data, uint_fast16_t size)
+{
+    if ((data == NULL) || (size == 0U)) {
         return;
     }
 #if TRACE_USE_LIBC_PRINTF
-    fwrite(pchBuffer, 1, hwSize, stdout);
+    (void)fwrite(data, 1U, size, stdout);
+#elif defined(TRACE_MCU_WRITE_BUFFER)
+    TRACE_MCU_WRITE_BUFFER(data, size);
 #else
-    /* Use a wrapper to print segment since TRACE_MCU_WRITE_STRING typically expects NULL-term */
-    /* However, SEGGER_RTT_Write can take length. 
-       If our platform macro supports length, we should use it. */
-    #ifdef TRACE_MCU_WRITE_BUFFER
-        TRACE_MCU_WRITE_BUFFER(pchBuffer, hwSize);
-    #else
-        /* Fallback: print char by char if no buffer write available */
-        for (uint_fast16_t n = 0; n < hwSize; n++) {
-            char __chTmp[2] = {pchBuffer[n], '\0'};
-            TRACE_MCU_WRITE_STRING(__chTmp);
+    for (uint_fast16_t i = 0U; i < size; i++) {
+        char text[2] = {data[i], '\0'};
+        trace_String(text);
+    }
+#endif
+}
+
+/** @brief Write eight hex digits. @param value Unsigned word. */
+static void trace_UInt32(uint32_t value)
+{
+#if TRACE_USE_LIBC_PRINTF
+    (void)printf("%08" PRIx32, value);
+#else
+    char text[12] = {0};
+    trace_String(trace_fmt_hex32(value, text));
+#endif
+}
+
+/** @brief Write four hex digits. @param value Unsigned halfword. */
+static void trace_UInt16(uint16_t value)
+{
+#if TRACE_USE_LIBC_PRINTF
+    (void)printf("%04x", (unsigned)value);
+#else
+    char text[8] = {0};
+    trace_String(trace_fmt_hex16(value, text));
+#endif
+}
+
+/** @brief Write two hex digits. @param value Unsigned byte. */
+static void trace_UInt8(uint8_t value)
+{
+#if TRACE_USE_LIBC_PRINTF
+    (void)printf("%02x", (unsigned)value);
+#else
+    char text[6] = {0};
+    trace_String(trace_fmt_hex8(value, text));
+#endif
+}
+
+/** @brief Write a decimal integer. @param value Signed word. */
+static void trace_Int32(int32_t value)
+{
+#if TRACE_USE_LIBC_PRINTF
+    (void)printf("%" PRId32, value);
+#else
+    char text[12] = {0};
+    trace_String(trace_fmt_int32(value, text));
+#endif
+}
+
+/** @brief Write a decimal integer. @param value Signed halfword. */
+static void trace_Int16(int16_t value)
+{
+    trace_Int32((int32_t)value);
+}
+
+/** @brief Write a decimal integer. @param value Signed byte. */
+static void trace_Int8(int8_t value)
+{
+    trace_Int32((int32_t)value);
+}
+
+/** @brief Write a decimal number. @param value Double precision input. */
+static void trace_Double(double value)
+{
+#if TRACE_USE_LIBC_PRINTF
+    (void)printf("%f", value);
+#else
+    char text[24] = {0};
+    trace_String(trace_fmt_float(value, text, 4U));
+#endif
+}
+
+/** @brief Write a decimal number. @param value Single precision input. */
+static void trace_Float(float value)
+{
+    trace_Double((double)value);
+}
+
+#if TRACE_USE_LIBC_PRINTF
+/**
+ * @brief Print hex columns followed by the printable bytes in memory order.
+ * @param data Start of the input array.
+ * @param count Number of elements.
+ * @param width Element width in bytes.
+ */
+static void trace_Dump(const void *data, size_t count, size_t width)
+{
+    const unsigned char *row = data;
+    const size_t columns = TRACE_DISPLAY_WIDTH / width;
+    const int digits = (int)(2U * width);
+
+    while ((count != 0U) && (columns != 0U)) {
+        const size_t used = count < columns ? count : columns;
+        for (size_t i = 0U; i < used; i++) {
+            const unsigned char *element = &row[i * width];
+            uint32_t value = 0U;
+            if (width == sizeof(uint32_t)) {
+                (void)memcpy(&value, element, sizeof(value));
+            } else if (width == sizeof(uint16_t)) {
+                uint16_t half = 0U;
+                (void)memcpy(&half, element, sizeof(half));
+                value = (uint32_t)half;
+            } else {
+                value = (uint32_t)*element;
+            }
+            (void)printf("%0*" PRIX32 " ", digits, value);
         }
-    #endif
-#endif
+        for (size_t i = used; i < columns; i++) {
+            (void)printf("%*s ", digits, "");
+        }
+        (void)putchar('\t');
+        for (size_t i = 0U; i < used * width; i++) {
+            const unsigned char ch = row[i];
+            (void)putchar(((ch >= 32U) && (ch < 127U)) ? (int)ch : '.');
+        }
+        trace_String("\r\n");
+        row += used * width;
+        count -= used;
+    }
 }
-
-static void __trace_string(const char * pchString)
-{
-#if TRACE_USE_LIBC_PRINTF
-    printf("%s", pchString);
 #else
-    TRACE_MCU_WRITE_STRING(pchString);
-#endif
-}
-
-static void __trace_uint32_to_string(uint32_t wValue)
+/**
+ * @brief Write unpadded hex streams without a temporary row buffer.
+ * @param data Start of the input array.
+ * @param count Number of elements.
+ * @param width Element width in bytes.
+ */
+static void trace_Dump(const void *data, size_t count, size_t width)
 {
-#if TRACE_USE_LIBC_PRINTF
-    printf("%08x", wValue);
-#else
-    char buf[12];
-    trace_fmt_hex32(wValue, buf);
-    TRACE_MCU_WRITE_STRING(buf);
-#endif
+    const unsigned char *bytes = data;
+    char text[12] = {0};
+    for (size_t i = 0U; i < count; i++) {
+        if (width == sizeof(uint32_t)) {
+            uint32_t value = 0U;
+            /* int and int32_t can be distinct 32-bit types. Read
+             * their native byte representation without aliasing them. */
+            unsigned char *raw = (unsigned char *)&value;
+            for (size_t n = 0U; n < sizeof(value); n++) {
+                raw[n] = bytes[n];
+            }
+            (void)trace_fmt_hex32(value, text);
+        } else if (width == sizeof(uint16_t)) {
+            (void)trace_fmt_hex16(((const uint16_t *)data)[i], text);
+        } else {
+            (void)trace_fmt_hex8(*bytes, text);
+        }
+        trace_String(text);
+        trace_String(" ");
+        bytes += width;
+    }
+    trace_String("\r\n");
 }
+#endif
 
-static void __trace_int32_to_string(int32_t nValue)
+/**
+ * @brief Write a stream of words.
+ * @param data Start of the input array.
+ * @param count Number of elements.
+ */
+static void trace_Words(const uint32_t *data, uint_fast16_t count)
 {
-#if TRACE_USE_LIBC_PRINTF
-    printf("%d", nValue);
-#else
-    char buf[12];
-    trace_fmt_int32(nValue, buf);
-    TRACE_MCU_WRITE_STRING(buf);
-#endif
+    trace_Dump(data, count, sizeof(*data));
 }
 
-static void __trace_uint16_to_string(uint16_t hwValue)
+/** @copydoc trace_Words */
+static void trace_HWords(const uint16_t *data, uint_fast16_t count)
 {
-#if TRACE_USE_LIBC_PRINTF
-    printf("%04x", hwValue);
-#else
-    char buf[8];
-    trace_fmt_hex16(hwValue, buf);
-    TRACE_MCU_WRITE_STRING(buf);
-#endif
+    trace_Dump(data, count, sizeof(*data));
 }
 
-static void __trace_int16_to_string(int16_t iValue)
+/** @copydoc trace_Words */
+static void trace_Bytes(const uint8_t *data, uint_fast16_t count)
 {
-#if TRACE_USE_LIBC_PRINTF
-    printf("%d", iValue);
-#else
-    char buf[8];
-    trace_fmt_int32((int32_t)iValue, buf);
-    TRACE_MCU_WRITE_STRING(buf);
-#endif
+    trace_Dump(data, count, sizeof(*data));
 }
 
-static void __trace_uint8_to_string(uint8_t chValue)
-{
-#if TRACE_USE_LIBC_PRINTF
-    printf("%02x", chValue);
-#else
-    char buf[6];
-    trace_fmt_hex8(chValue, buf);
-    TRACE_MCU_WRITE_STRING(buf);
-#endif
-}
-
-static void __trace_int8_to_string(int8_t cValue)
-{
-#if TRACE_USE_LIBC_PRINTF
-    printf("%d", cValue);
-#else
-    char buf[6];
-    trace_fmt_int32((int32_t)cValue, buf);
-    TRACE_MCU_WRITE_STRING(buf);
-#endif
-}
-
-static void __trace_float_to_string(float fValue)
-{
-#if TRACE_USE_LIBC_PRINTF
-    printf("%f", fValue);
-#else
-    char buf[24];
-    trace_fmt_float((double)fValue, buf, 4);
-    TRACE_MCU_WRITE_STRING(buf);
-#endif
-}
-
-static void __trace_double_to_string(double dfValue)
-{
-#if TRACE_USE_LIBC_PRINTF
-    printf("%f", dfValue);
-#else
-    char buf[24];
-    trace_fmt_float(dfValue, buf, 4);
-    TRACE_MCU_WRITE_STRING(buf);
-#endif
-}
-
-/*============================ STREAM OUTPUT =================================*/
-
-#if TRACE_USE_LIBC_PRINTF
-
-#define __OUTPUT_STREAM(__TYPE, __ADDR, __SIZE, __FORMAT_STR, __BLANK)          \
-    do {                                                                        \
-        int_fast8_t n = 0;                                                      \
-        uint_fast16_t __Size = (__SIZE);                                        \
-        __TYPE *pSrc = (__TYPE *)(__ADDR);                                      \
-        uint8_t *pchSrc;                                                        \
-        while(__Size > (TRACE_DISPLAY_WIDTH / sizeof(__TYPE))) {                \
-            for (n = 0; n < (TRACE_DISPLAY_WIDTH / sizeof(__TYPE)); n++) {      \
-                printf(__FORMAT_STR, pSrc[n]);                                  \
-            }                                                                   \
-                                                                                \
-            printf("\t");                                                       \
-            pchSrc = (uint8_t *)pSrc;                                           \
-                                                                                \
-            for (n = 0; n < TRACE_DISPLAY_WIDTH; n++) {                         \
-                char c = pchSrc[n];                                             \
-                if (c >= 127 || c < 32) {                                       \
-                    c = '.';                                                    \
-                }                                                               \
-                printf("%c", c);                                                \
-            }                                                                   \
-                                                                                \
-            printf("\r\n");                                                     \
-                                                                                \
-            pSrc += (TRACE_DISPLAY_WIDTH / sizeof(__TYPE));                     \
-            __Size -= (TRACE_DISPLAY_WIDTH / sizeof(__TYPE));                   \
-        }                                                                       \
-                                                                                \
-        if (__Size > 0) {                                                       \
-            for (n = 0; n < __Size; n++) {                                      \
-                printf(__FORMAT_STR, pSrc[n]);                                  \
-            }                                                                   \
-            for (   n = 0;                                                      \
-                    n < (TRACE_DISPLAY_WIDTH/sizeof(__TYPE) - __Size);          \
-                    n++) {                                                      \
-                printf(__BLANK);                                                \
-            }                                                                   \
-            printf("\t");                                                       \
-            pchSrc = (uint8_t *)pSrc;                                           \
-            for (n = 0; n < __Size * sizeof(__TYPE); n++) {                     \
-                char c = pchSrc[n];                                             \
-                if (c > 127 || c < 32) {                                        \
-                    c = '.';                                                    \
-                }                                                               \
-                printf("%c", c);                                                \
-            }                                                                   \
-                                                                                \
-            printf("\r\n");                                                     \
-        }                                                                       \
-    } while(0)
-
-#else /* MCU lightweight path */
-
-#define __OUTPUT_STREAM_MCU(__TYPE, __ADDR, __SIZE, __FMT_FN)                   \
-    do {                                                                        \
-        uint_fast16_t __Size = (__SIZE);                                        \
-        __TYPE *pSrc = (__TYPE *)(__ADDR);                                      \
-        char buf[12];                                                           \
-        for (uint_fast16_t i = 0; i < __Size; i++) {                            \
-            __FMT_FN(pSrc[i], buf);                                             \
-            TRACE_MCU_WRITE_STRING(buf);                                        \
-            TRACE_MCU_WRITE_STRING(" ");                                        \
-        }                                                                       \
-        TRACE_MCU_WRITE_STRING("\r\n");                                         \
-    } while(0)
-
-#endif /* TRACE_USE_LIBC_PRINTF */
-
-static void __trace_word_stream(uint32_t *pwStream, uint_fast16_t hwSize)
-{
-#if TRACE_USE_LIBC_PRINTF
-    __OUTPUT_STREAM(uint32_t, pwStream, hwSize, "%08X ", "         ");
-#else
-    __OUTPUT_STREAM_MCU(uint32_t, pwStream, hwSize, trace_fmt_hex32);
-#endif
-}
-
-static void __trace_hword_stream(uint16_t *phwStream, uint_fast16_t hwSize)
-{
-#if TRACE_USE_LIBC_PRINTF
-    __OUTPUT_STREAM(uint16_t, phwStream, hwSize, "%04X ", "     ");
-#else
-    __OUTPUT_STREAM_MCU(uint16_t, phwStream, hwSize, trace_fmt_hex16);
-#endif
-}
-
-static void __trace_byte_stream(uint8_t *pchStream, uint_fast16_t hwSize)
-{
-#if TRACE_USE_LIBC_PRINTF
-    __OUTPUT_STREAM(uint8_t, pchStream, hwSize, "%02X ", "   ");
-#else
-    __OUTPUT_STREAM_MCU(uint8_t, pchStream, hwSize, trace_fmt_hex8);
-#endif
-}
-
-/* EOF */
+const i_trace_t TRACE = {
+    .Init = trace_Init,
+    .ToString = {
+        .Double = trace_Double,
+        .Float = trace_Float,
+        .UInt32 = trace_UInt32,
+        .Int32 = trace_Int32,
+        .UInt16 = trace_UInt16,
+        .Int16 = trace_Int16,
+        .UInt8 = trace_UInt8,
+        .Int8 = trace_Int8,
+        .String = trace_String,
+        .Buffer = trace_Buffer,
+        .Words = trace_Words,
+        .HWords = trace_HWords,
+        .Bytes = trace_Bytes,
+    },
+};

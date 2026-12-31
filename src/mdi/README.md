@@ -54,7 +54,7 @@ peripheral/<chip>/mdi/
 | PWM 更新 | 可选 `MDI_PWM_StageCycle/Commit` | 仅对明确支持预装载提交的资源生成；G431 bridge 不提供 Commit |
 | PWM 生命周期 | `MDI_PWM_Enable`、`MDI_PWM_SafeStop`、`MDI_PWM_ClearFault` | 输出门控、停机和故障锁存 |
 | Timer | `MDI_TIMER_SetFrequency`、`MDI_TIMER_Start/Stop`、`MDI_TIMER_IsRunning` | 可配置外设计数器；不注册回调 |
-| Raw tick | `MDI_TICK_Now` | 无单位原始计数；基准由调用者拥有，超时使用 perfc 显式槽 |
+| Raw tick | `MDI_TICK_Now` | 64 位原始计数，调用者保存基准。微秒超时用 `mtime_IsExpired` |
 | 板级维护 | `mdi_Init`、`mdi_Service`、`mdi_Clock` | MODUS 调用的板级扩展点；不属于 `core/`，不传运行时对象 |
 | 总线 | `MDI_I2C_Transfer`、`MDI_SPI_Transfer` | 有界同步事务，缓冲区只在调用期间借用；`wTimeoutUs` 是每个阻塞阶段的预算 |
 | 字节流 feature | `MDI_STREAM_Write`、`MDI_STREAM_Read`、`MDI_STREAM_Available`、`MDI_STREAM_IsBusy` | 静态绑定字节流 provider；DWIN、板间链路等协议在上层 driver 实现 |
@@ -96,6 +96,28 @@ RX 队列，`Read` 立即返回已有字节，协议分帧由上层 driver 负�
 I2C、EEPROM 等可选能力。feature 可以通过绑定宏接受编译期参数，也可以维护自己的
 同步状态，但不能把运行时对象分派重新引入热路径，更不能改变 core 接口的含义。
 
+## 原始计数与超时
+
+板级在完成时钟配置后检查 `mtime_Init(hz)` 的返回值。使用 SysTick 的目标在每次
+1 ms 中断入口首先调用 `mtime_OnSysTick()`。该步骤独立于 `modus_Clock()`。
+板级可以在 `instance.h` 中把 `raw_tick` 绑定到同一个计时源。
+
+```c
+#include "mdi/mdi.h"
+#include "mtime.h"
+
+MDI_INLINE mdi_tick_t raw_tick_tick_Now(void)
+{
+    return mtime_RawNow();
+}
+```
+
+`MDI_TICK_Now(raw_tick)` 返回原始计数，频率由 `mtime_RawFrequency()` 给出。
+测量耗时请保存 `mdi_tick_t` 起点并做无符号减法。需要超时时，调用者单独保存
+`mtime_tick_t start = mtime_Now();`，后续轮询 `mtime_IsExpired(start, MTIME_MS(5U))`。
+微秒起点按 32 位回绕，请在整圈过去前检查到期。详见
+[时间接口](../../docs/v0.7/interfaces.md#mtimeh)。
+
 ## 板级维护回调
 
 MODUS core 只声明并调用三个无参数边界：
@@ -106,26 +128,26 @@ void mdi_Service(void);  /* modus_Run() 前台路径 */
 void mdi_Clock(void);    /* modus_Clock() 的 1 ms 路径 */
 ```
 
-三个函数由目标板 `peripheral/<chip>/mdi/service.c` 提供强实现，MODUS core 保留弱空
-实现。`mdi_Init()` 只做一次性的 MDI 状态和配置初始化；`mdi_Service()` 是通用扩展点，
-当前板可以在其中组合 ADC DMA 块处理、均值更新、下一批采样触发、板间维护等工作；
-`mdi_Clock()` 只做轻量维护；当前两个板的实现为空。公共 core 不规定 ADC 是唯一服务，也不向回调
-传递 `HW`、运行时对象或函数表。
+目标板在 `peripheral/<chip>/mdi/service.c` 中实现这三个函数。MODUS 提供弱空实现。
+需要显式指定外部实现的工具链可定义 `MODUS_EXTERNAL_MDI=1` 并提供全部三个函数。
+
+有效的首次 `modus_Init(&hw)` 会先执行 `mdi_Init()`，然后绑定可选的默认 Flash 并
+初始化对象。注册表封闭前，`modus_Run()` 和 `modus_Clock()` 都不分发回调。
+应检查 `modus_Init` 返回值。某个对象初始化失败时，框架返回首个错误，已成功的对象
+仍可运行。由应用决定是否进入前台循环。
+
+每轮 `modus_Run()` 先执行 `mdi_Service()`，再运行各对象。前台服务可处理 ADC DMA
+数据块、更新均值或启动下一批采样。`modus_Clock()` 先调用板级 `mdi_Clock()`，
+再调用有 Clock 的对象。`MODUS_CLASS_CLOCK_ENABLE=0` 只裁剪逐对象的 Clock 分发。
 
 `peripheral/<chip>/mdi/state.c` 只定义由 `instance.h` 静态绑定引用的共享存储，例如 DMA
 缓冲、发布序号、均值快照和 Stream 队列。它不是运行时硬件对象，也不替代 `service.c`
 的调度职责。
 
-以 ADC 为例，`core/adc.h` 只负责单值读取；`adc_dma.h` 负责完成发布和缓冲区所有权；
-`adc_mean.h` 负责批量均值。`SAMPLE_COUNT` 由芯片实例或构建配置在编译期提供，改变它
-会同时改变 DMA 布局和生成代码。不同通道重复次数或新的滤波算法应新增 feature 或采集
-组，而不是扩张 core。
-
-`core/adc.h` 只定义最基本的单通道 ADC code 读取；ADC 扫描组、DMA 完成发布、多采样
-均值和按通道视图属于可选的 `feature/adc_dma.h`、`feature/adc_mean.h`。应用通常只看
-`MDI_ADC_Read`，DMA flag、缓冲区所有权和均值
-过程由 feature 与芯片后端内部完成；若采样由轮询 tick 驱动，板级 `service.c` 在
-`mdi_Service()` 中完成调度和滤波发布，应用不再直接调用 ADC service。
+应用通过 `MDI_ADC_Read` 读取单通道结果。`core/adc.h` 定义单值读取，
+`feature/adc_dma.h` 负责完成发布与缓冲区所有权，`feature/adc_mean.h` 负责批量均值。
+`SAMPLE_COUNT` 由芯片实例或构建配置在编译期提供，改变它会同时改变 DMA 布局和
+生成代码。轮询采样由板级 `mdi_Service()` 统一调度和发布结果。
 
 G431 和模板的轮询采样频率通过板级 `mdi/service.h` 的
 `mdi_service_SetAdcFrequency(wHz)` 设置。它修改实际软件周期，从调用时刻重新计时；首次 Service 立即启动，DMA 忙时保留到期请求，成功启动后重新计时，不追赶积压次数。范围为 1..1000000 Hz，周期向上取整为微秒；主循环延迟与 DMA 耗时决定实际频率，这个范围不是硬件保证。非法设置保留旧周期。setter 与 Service 限定前台串行调用。真实硬件触发资源可以独立提供 `MDI_ADC_SetSampleFrequency`，均值绑定不会生成这一能力。
@@ -185,7 +207,7 @@ JDR 寄存器，并不强制使用 DMA；DMA 扫描、批量均值和其他滤�
 可以通过同一个稳定帧契约提供给 FOC，选择哪一种由芯片实例的实时性和缓冲区所有权决定。
 
 如果需要从零参考一个多外设芯片实例，可查看模板工程的
-[`peripheral/template`](../../../../peripheral/template/README.md)。它使用抽象的 32 位
+`peripheral/template/README.md`。它使用抽象的 32 位
 寄存器模型，同时展示 GPIO、并口 DAC、三相 ADC、PWM、硬件/软件 I2C 和 SPI EEPROM
 如何绑定到同一套 MDI 应用接口。
 
@@ -269,22 +291,37 @@ PWM、Fault 和位置读取绑定成直接调用。
 
 ## 验证和维护
 
-`tests/run_tests.py` 是 MDI 的唯一测试入口，保留三类最小检查：
+在 Modus 仓库根目录运行以下命令。工具链需要 Python 3、主机 GCC 与 GNU ld、
+支持 Cortex-M4 的 Clang 和 `llvm-objdump`。如果工具不在 PATH 中，用 `HOST_CC`、
+`ARM_CC`、`ARM_OBJDUMP` 指定可执行文件。
 
-1. 主机契约测试：验证 IO、采样、PWM、软件 I2C 和 SPI EEPROM 行为。
-2. 负编译测试：验证错误资源类型、单位、能力和物理映射在编译期失败。
-3. Cortex-M 汇编检查：在 `-O2` 和 `-Os` 下比较直接实现与 MDI 实现，确认热路径不
-   生成 `bl`/函数指针调用。
-
-运行方式：
-
-```text
-python modus/src/mdi/tests/run_tests.py
+```sh
+python src/mdi/tests/run_tests.py
 ```
 
-新增芯片时应优先增加 `peripheral/<chip>/mdi/instance.h` 和后端验证，不要复制一套
-新的公共 MDI 头文件。MODUS 的设计索引见
-[modus/readme.md](../../../modus/readme.md)。
+独立运行使用测试寄存器和真实的公共接口，所有编译产物都写入临时目录。
+
+- 主机检查公共头文件依赖、IO、计时、采样、DMA、PWM、FOC、UART、软件 I2C 和 SPI EEPROM。
+- 启动测试通过 [链接脚本](../../tests/init_infos.ld) 链接实际的 `modus.c` 和 `mbase.c`，
+  验证板级回调顺序、失败对象隔离、日志开关和对象 Clock 裁剪。
+- 负编译检查资源类型、单位、缺失的能力及越界参数，并核对失败原因。
+- Cortex-M4 检查以 `-O2` 和 `-Os` 编译，关闭 LTO，比较直接访问与 MDI 的指令和
+  符号引用，检查热路径是否存在额外调用。
+
+如果 Modus 是模板工程的直接子模块，脚本自动从父目录加载板级测试。独立检出时，
+将 `MODUS_TEMPLATE_ROOT` 指向配套的模板工程根目录，保持本仓库的源码参与编译。
+在 PowerShell 中可这样运行。
+
+```powershell
+$env:MODUS_TEMPLATE_ROOT = (Resolve-Path ../modus_template).Path
+python src/mdi/tests/run_tests.py
+Remove-Item Env:MODUS_TEMPLATE_ROOT
+```
+
+板级组额外运行模板和 G431 的寄存器、ADC、PWM、物理引脚映射负编译、跨端口写及
+应用示例检查。没有找到模板时会显示 `SKIP board suite`。显式指定的目录缺失或不完整
+会使测试失败。板级测试仍需配合目标构建和实测，详见 [MDI 设计](DESIGN.md) 与
+[Modus 文档索引](../../readme.md)。
 
 MDI 的 C/C++ 头文件、示例和文档统一使用 CRLF；宏续行反斜杠固定在第 81 列，便于
 Windows 工具链和代码审查保持一致。

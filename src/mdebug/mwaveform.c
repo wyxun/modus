@@ -1,5 +1,5 @@
 #include "mwaveform.h"
-#include "modus.h"
+#include "mtime.h"
 #include "segger_rtt/SEGGER_RTT.h"
 #include <string.h>
 
@@ -23,7 +23,7 @@ typedef struct {
     volatile uint32_t       wBatchWCount;
     volatile uint32_t       wBatchRCount;
     volatile uint32_t       wSampleIndex;
-    int64_t                 lLastBatchFlushMs;
+    uint32_t                wLastBatchFlushMs;
 #else
     uint8_t                 achBuf[MWAVEFORM_FIFO_DEPTH][MWAVEFORM_FRAME_SIZE];
     uint16_t                ahwBufLen[MWAVEFORM_FIFO_DEPTH];
@@ -82,6 +82,7 @@ static uint16_t mwaveform_pack_meta(uint8_t *pchBuffer, uint8_t chCount,
                                                periodNs, batchDepth);
 }
 
+#if MWAVEFORM_BATCH_ENABLE
 static uint16_t mwaveform_pack_batch(
     uint8_t *pchBuffer, const mwaveform_batch_sample_t *atSamples,
     uint8_t chCount, uint16_t ringDepth, uint16_t startOffset,
@@ -96,6 +97,7 @@ static uint16_t mwaveform_pack_batch(
         pchBuffer, atSamples, chCount, ringDepth, startOffset,
         sampleCount, startSampleIndex, periodNs);
 }
+#endif
 
 /*============================ PUBLIC API ====================================*/
 
@@ -335,7 +337,7 @@ static void send_descriptor_frame(void)
     SEGGER_RTT_Write(MWAVEFORM_RTT_CHANNEL, achBuf, hwLen);
 }
 
-static void send_metadata_frame(int64_t lNow)
+static void send_metadata_frame(void)
 {
     uint8_t achBuf[32];
     uint16_t hwLen = mwaveform_pack_meta(
@@ -344,7 +346,6 @@ static void send_metadata_frame(int64_t lNow)
 
     if (SEGGER_RTT_Write(MWAVEFORM_RTT_CHANNEL, achBuf, hwLen) == hwLen) {
         s_tWave.bRequestMeta = false;
-        (void)lNow;
     } else {
         s_tWave.wRTTFullCount++;
     }
@@ -355,27 +356,26 @@ static void send_metadata_frame(int64_t lNow)
  */
 static void mwaveform_Poll(void)
 {
-    static int64_t s_lLastDescTick = 0;
-    static int64_t s_lLastMetaTick = 0;
-    static int64_t s_lLastDropTick = 0;
-    extern int64_t get_system_ms(void);
-    int64_t lNow = get_system_ms();
+    static uint32_t s_wLastDescTick = 0U;
+    static uint32_t s_wLastMetaTick = 0U;
+    static uint32_t s_wLastDropTick = 0U;
+    const uint32_t wNow = mtime_NowMs();
 
     if (s_tWave.bIsRunning &&
-        (s_tWave.bRequestDesc || (lNow - s_lLastDescTick >= 1000))) {
-        s_lLastDescTick      = lNow;
+        (s_tWave.bRequestDesc || (wNow - s_wLastDescTick >= 1000U))) {
+        s_wLastDescTick      = wNow;
         s_tWave.bRequestDesc = false;
         send_descriptor_frame();
     }
 
     if (s_tWave.bIsRunning &&
-        (s_tWave.bRequestMeta || (lNow - s_lLastMetaTick >= 1000))) {
-        s_lLastMetaTick = lNow;
-        send_metadata_frame(lNow);
+        (s_tWave.bRequestMeta || (wNow - s_wLastMetaTick >= 1000U))) {
+        s_wLastMetaTick = wNow;
+        send_metadata_frame();
     }
 
-    if (lNow - s_lLastDropTick >= 1000) {
-        s_lLastDropTick = lNow;
+    if (wNow - s_wLastDropTick >= 1000U) {
+        s_wLastDropTick = wNow;
         s_tWave.wLastIntervalDrops = s_tWave.wIntervalDropCount;
         s_tWave.wIntervalDropCount = 0;
     }
@@ -387,7 +387,7 @@ static void mwaveform_Poll(void)
 
         while (bFlush && wPending > 0u && s_tWave.chCount > 0u) {
             bFlush = (wPending >= MWAVEFORM_BATCH_SIZE) ||
-                     (lNow - s_tWave.lLastBatchFlushMs >=
+                     (wNow - s_tWave.wLastBatchFlushMs >=
                       MWAVEFORM_BATCH_FLUSH_MS);
             if (!bFlush) break;
 
@@ -412,7 +412,7 @@ static void mwaveform_Poll(void)
             if (SEGGER_RTT_Write(MWAVEFORM_RTT_CHANNEL,
                                  s_tWave.achBatchFrame, hwLen) == hwLen) {
                 s_tWave.wBatchRCount += hwToSend;
-                s_tWave.lLastBatchFlushMs = lNow;
+                s_tWave.wLastBatchFlushMs = wNow;
             } else {
                 s_tWave.wRTTFullCount++;
                 break;
@@ -556,8 +556,11 @@ const mwaveform_api_t mwaveform = {
     .ClearDropCount = mwaveform_ClearDropCount,
 };
 
-/* Weak callback — invoked by the MODUS 1kHz tick. */
-__attribute__((weak)) void mwaveform_Default_Step_Callback(void) {
+/* PE needs a strong definition for calls from the dispatcher. */
+#if !defined(_WIN32)
+__attribute__((weak))
+#endif
+void mwaveform_Default_Step_Callback(void) {
     s_tWave.wDefaultStepCount++;
     if (!s_tWave.bExternalDrive) {
         mwaveform.Step();
@@ -613,6 +616,9 @@ const mwaveform_api_t mwaveform = {
     .ClearDropCount = dummy_void,
 };
 
-__attribute__((weak)) void mwaveform_Default_Step_Callback(void) {}
+#if !defined(_WIN32)
+__attribute__((weak))
+#endif
+void mwaveform_Default_Step_Callback(void) {}
 
 #endif /* MWAVEFORM_ENABLE */

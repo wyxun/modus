@@ -1,286 +1,294 @@
+/**
+ * @file mstorage.c
+ * @brief Restore, save and reset independent Flash-backed RAM mirrors.
+ * @author MODUS contributors
+ * @date 2026-12-31
+ */
 #include "mstorage.h"
-#include "mlog.h"
 #include "mdebug/util_debug.h"
 #include <string.h>
 
-int mstorage_Run(uintptr_t wObjectAddr);
-int mstorage_Clock(uintptr_t wObjectAddr);
+/* Clock requests a foreground comparison, never an unconditional save. */
+enum { MSTORAGE_CHECK_DIRTY = Modus_Event03 };
 
-static uint16_t mstorage_CalculateCrc16(uint8_t *pchData, uint16_t hwLen)
+/* Only the startup binding is global. Each instance snapshots its device. */
+static mdi_flash_t *s_ptDefaultFlash = NULL;
+
+/** @brief Supply the device for subsequent Init calls.
+ * @param ptFlash Board Flash device, or NULL. @return None. */
+void mstorage_SetDefaultFlash(void *ptFlash)
 {
-    uint16_t hwCrc = 0xFFFF;
-    for (uint16_t i = 0; i < hwLen; i++) {
+    s_ptDefaultFlash = (mdi_flash_t *)ptFlash;
+}
+
+/** @brief Compute the CRC-16/MODBUS payload checksum.
+ * @param pchData Bytes to include. @param hwLen Byte count.
+ * @return Checksum after processing these bytes. */
+static uint16_t mstorage_CalculateCrc16(const uint8_t *pchData,
+                                        uint16_t hwLen)
+{
+    uint16_t hwCrc = 0xFFFFU;
+    for (uint16_t i = 0U; i < hwLen; ++i) {
         hwCrc ^= (uint16_t)pchData[i];
-        for (int j = 0; j < 8; j++) {
-            if (hwCrc & 0x0001) {
-                hwCrc = (hwCrc >> 1) ^ 0xA001; // CRC-16-Modbus
+        for (uint8_t j = 0U; j < 8U; ++j) {
+            if ((hwCrc & 1U) != 0U) {
+                hwCrc = (uint16_t)((hwCrc >> 1U) ^ 0xA001U);
             } else {
-                hwCrc >>= 1;
+                hwCrc >>= 1U;
             }
         }
     }
     return hwCrc;
 }
 
-// Define a global storage base of type modus_base_t
-static modus_base_t s_tStorageBase;
-// Define and initialize a global storage base configuration
-modus_base_cfg_t s_tStorageBaseCfg = {
-    .wId = MODUS_STORAGE,
-    .wParent = 0,
-    .FcnInterface = {
-        .Clock = mstorage_Clock,
-        .Run   = mstorage_Run,
-    },
-};
-
-/** @brief 模块级默认 Flash 设备，由 modus_Init 通过注入 */
-static mdi_flash_t *s_ptDefaultFlash = NULL;
-
-void mstorage_SetDefaultFlash(void *ptFlash)
+/** @brief Prevent an erase if the full update cannot be issued.
+ * @param ptDev Flash binding. @return True for complete devices. */
+static bool mstorage_HasOps(const mdi_flash_t *ptDev)
 {
-    s_ptDefaultFlash = (mdi_flash_t *)ptFlash;
+    return ptDev != NULL && ptDev->fnRead != NULL &&
+           ptDev->fnWrite != NULL && ptDev->fnErase != NULL &&
+           ptDev->fnUnlock != NULL && ptDev->fnLock != NULL;
 }
 
-/**
- * @brief Handle storage events.
- */
-void mstorage_EventHandle(mstorage_t *ptThis, uint32_t wEvent)
+/** @brief Verify the staged read cannot overwrite the live RAM mirror.
+ * @param ptCfg Valid storage configuration. @return True for safe staging. */
+static bool mstorage_HasReadBuffer(const mstorage_cfg_t *ptCfg)
 {
-    if (ptThis == NULL || ptThis->ptStorageObject == NULL) {
-        MLOG(E, "Error: ptThis or ptThis->ptStorageObject is NULL.\n");
-        return;
+    const mstorage_data_t *ptObj = ptCfg->ptStorageObject;
+    const uint32_t wSize = (uint32_t)ptObj->hwStorageLength + 2U;
+    if (ptCfg->pchReadBuffer == NULL) {
+        return ptCfg->wReadBufferSize == 0U &&
+               wSize <= MSTORAGE_LOCAL_READ_SIZE;
     }
-
-    mstorage_data_t *ptObj  = ptThis->ptStorageObject;
-    mdi_flash_t     *ptFlash = ptObj->ptFlash;
-    uint32_t         wAddr   = ptObj->wFlashAddr;
-    uint16_t         len     = ptObj->hwStorageLength;
-
-    if (ptFlash == NULL) {
-        MLOG(E, "MStorage: Flash device is not configured.\n");
-        return;
+    const uintptr_t wRam = (uintptr_t)ptObj->pchStorageStartAddr;
+    const uintptr_t wBuffer = (uintptr_t)ptCfg->pchReadBuffer;
+    if (ptCfg->wReadBufferSize < wSize) {
+        return false;
     }
-
-    if (wEvent & Event_Storage)
-    {
-        uint16_t hwCrc = mstorage_CalculateCrc16(
-            ptObj->pchStorageStartAddr, len);
-
-        /* Append CRC at the end (2 bytes, little-endian) */
-        ptObj->pchStorageStartAddr[len]     = (uint8_t)(hwCrc & 0xFF);
-        ptObj->pchStorageStartAddr[len + 1] = (uint8_t)((hwCrc >> 8) & 0xFF);
-
-        MLOGF(I, "MStorage: Saving data, CRC: 0x%04X\n", hwCrc);
-
-        int32_t nUnlock = mdi_flash_Unlock(ptFlash);
-        int32_t nErase = -1;
-        int32_t nRet = -1;
-        int32_t nLock = -1;
-
-        if (nUnlock >= 0) {
-            nErase = mdi_flash_Erase(
-                ptFlash, wAddr, (uint32_t)(len + 2));
-            if (nErase >= 0) {
-                nRet = mdi_flash_Write(
-                    ptFlash, wAddr, ptObj->pchStorageStartAddr,
-                    (uint32_t)(len + 2));
-            }
-            nLock = mdi_flash_Lock(ptFlash);
-        }
-
-        if (nUnlock >= 0 && nErase >= 0 && nRet >= 0 && nLock >= 0) {
-            ptThis->hwLastCrc = hwCrc;
-        } else {
-            MLOGF(E, "MStorage: Write Failed (%d/%d/%d/%d).\n",
-                  (int)nUnlock, (int)nErase, (int)nRet, (int)nLock);
-        }
-    }
-
-    if (wEvent & Event_ResetDefault)
-    {
-        MLOG(W, "MStorage: Blanking Flash (RAM untouched)...\n");
-        /* 只清空 Flash，不修改 RAM。
-         * 系统继续以当前 RAM 数据运行，硬件行为不受影响。
-         * 下次上电时 mstorage_Init 检测到 Flash 全 FF，
-         * 会将编译期静态默认值保存到 Flash 并恢复。 */
-        int32_t nUnlock = mdi_flash_Unlock(ptFlash);
-        int32_t nErase = -1;
-        int32_t nLock = -1;
-
-        if (nUnlock >= 0) {
-            nErase = mdi_flash_Erase(
-                ptFlash, wAddr, (uint32_t)(len + 2));
-            nLock = mdi_flash_Lock(ptFlash);
-        }
-        if (nUnlock < 0 || nErase < 0 || nLock < 0) {
-            MLOGF(E, "MStorage: Blank Failed (%d/%d/%d).\n",
-                  (int)nUnlock, (int)nErase, (int)nLock);
-        }
-
-        /* 同步 hwLastCrc 到当前 RAM 的 CRC，
-         * 防止 Clock 检测到"CRC 变化"立即把当前 RAM 重写回 Flash。 */
-        ptThis->hwLastCrc = mstorage_CalculateCrc16(
-            ptObj->pchStorageStartAddr, len);
-        MLOG(I, "MStorage: Flash blanked. Reboot to apply defaults.\n");
-    }
-
-    if (wEvent & Event_GetData)
-    {
-        MLOG(I, "MStorage: Loading data...\n");
-        int32_t nRet = mdi_flash_Read(ptFlash, wAddr, 
-                                      ptObj->pchStorageStartAddr, 
-                                      (uint32_t)(len + 2));
-
-        if (nRet >= 0) {
-            uint16_t hwReadCrc = ptObj->pchStorageStartAddr[len];
-            hwReadCrc |= (uint16_t)(ptObj->pchStorageStartAddr[len + 1] << 8);
-
-            uint16_t hwCalcCrc = mstorage_CalculateCrc16(
-                ptObj->pchStorageStartAddr, len);
-
-            if (hwReadCrc == hwCalcCrc) {
-                ptThis->hwLastCrc = hwReadCrc;
-                MLOG(I, "MStorage: Load Success, CRC Match.\n");
-            } else {
-                MLOGF(E, "MStorage: CRC Mismatch! Read: 0x%04X, Calc: 0x%04X\n", 
-                      hwReadCrc, hwCalcCrc);
-            }
-        } else {
-            MLOGF(E, "MStorage: Read Failed (%d).\n", (int)nRet);
-        }
-    }
+    return wBuffer > wRam ? wBuffer - wRam >= wSize :
+                            wRam - wBuffer >= ptCfg->wReadBufferSize;
 }
 
-/**
- * @brief Run the storage object.
- */
-int mstorage_Run(uintptr_t wObjectAddr)
+/** @brief Restore only the exact bytes that passed the CRC check.
+ * @param ptThis Storage instance. @param pbBlank True for erased Flash.
+ * @return MODUS_EFAIL on incomplete I/O, MODUS_EIO on bad CRC, else zero. */
+static int mstorage_Load(mstorage_t *ptThis, bool *pbBlank)
 {
-    mstorage_t *ptThis = (mstorage_t *)wObjectAddr;
-
-    if (ptThis == NULL || ptThis->ptBase == NULL) {
-        MLOG(E, "Error: ptThis or ptThis->ptBase is NULL.\n");
+    const mstorage_data_t *ptObj = &ptThis->tStorageObject;
+    const uint32_t wSize = (uint32_t)ptObj->hwStorageLength + 2U;
+    uint8_t achLocal[MSTORAGE_LOCAL_READ_SIZE] = {0};
+    uint8_t *pchRead = ptThis->pchReadBuffer != NULL ?
+                       ptThis->pchReadBuffer : achLocal;
+    const int32_t nRead = mdi_flash_Read(ptObj->ptFlash,
+        ptObj->wFlashAddr, pchRead, wSize);
+    if (nRead != 0 && nRead != (int32_t)wSize) {
+        MLOGF(E, "MStorage: Read failed (%d).\n", (int)nRead);
         return MODUS_EFAIL;
     }
 
-    uint32_t wEvent = mbase_EventPend(ptThis->ptBase);
-    if (wEvent) {
-        mstorage_EventHandle(ptThis, wEvent);
-    }
-
-    return MODUS_SUCCESS;
-}
-
-/**
- * @brief Clock task for storage object.
- */
-int mstorage_Clock(uintptr_t wObjectAddr)
-{
-    mstorage_t *ptThis = (mstorage_t *)wObjectAddr;
-
-    if (ptThis == NULL || ptThis->ptStorageObject == NULL) {
-        return MODUS_EFAIL;
-    }
-
-    if (ptThis->hwStorageTimeOut == 0) {
-        return MODUS_SUCCESS;
-    }
-
-    if (ptThis->wTimer > 0) {
-        ptThis->wTimer--;
-    } else {
-        ptThis->wTimer = ptThis->hwStorageTimeOut;
-
-        uint16_t hwCurrentCrc = mstorage_CalculateCrc16(
-            ptThis->ptStorageObject->pchStorageStartAddr,
-            ptThis->ptStorageObject->hwStorageLength
-        );
-
-        if (hwCurrentCrc != ptThis->hwLastCrc) {
-            mbase_EventPost(ptThis->ptBase->wId, Event_Storage);
-        }
-    }
-
-    return MODUS_SUCCESS;
-}
-
-/**
- * @brief Initialize the storage object.
- */
-int mstorage_Init(uintptr_t wObjectAddr, uintptr_t wObjectCfgAddr)
-{
-    mstorage_t     *ptThis = (mstorage_t *)wObjectAddr;
-    mstorage_cfg_t *ptCfg  = (mstorage_cfg_t *)wObjectCfgAddr;
-
-    if (ptThis == NULL || ptCfg == NULL) {
-        MLOG(E, "Error: ptThis or ptCfg is NULL.\n");
-        return MODUS_EFAIL;
-    }
-
-    ptThis->ptStorageObject  = ptCfg->ptStorageObject;
-    ptThis->ptBase           = &s_tStorageBase;
-    ptThis->hwStorageTimeOut = ptCfg->hwStorageTimeOut;
-    ptThis->wTimer           = ptCfg->hwStorageTimeOut;
-
-    s_tStorageBaseCfg.wParent = wObjectAddr;
-    int wRet = mbase_Init(ptThis->ptBase, &s_tStorageBaseCfg);
-    if (wRet < 0) {
-        MLOGF(E, "mbase_Init failed: %d\n", wRet);
-        return wRet;
-    }
-
-    mstorage_data_t *ptObj  = ptThis->ptStorageObject;
-
-    /* 若配置时 ptFlash 未填，使用 modus_Init 注入的全局默认值 */
-    if (ptObj != NULL && ptObj->ptFlash == NULL) {
-        ptObj->ptFlash = s_ptDefaultFlash;
-    }
-
-    mdi_flash_t     *ptFlash = ptObj ? ptObj->ptFlash : NULL;
-
-    if (ptObj == NULL || ptFlash == NULL) {
-        return MODUS_SUCCESS; /* No flash configured, skip init read */
-    }
-
-    uint32_t wAddr = ptObj->wFlashAddr;
-    uint16_t len   = ptObj->hwStorageLength;
-
-    /* Initial read from Flash */
-    int32_t nRead = mdi_flash_Read(
-        ptFlash, wAddr, ptObj->pchStorageStartAddr,
-        (uint32_t)(len + 2));
-    if (nRead < 0) {
-        MLOGF(E, "MStorage: Initial read failed (%d).\n", (int)nRead);
-        return MODUS_EFAIL;
-    }
-
-    bool bIsBlank = true;
-    for (uint16_t i = 0; i < len + 2; i++) {
-        if (ptObj->pchStorageStartAddr[i] != 0xFF) {
-            bIsBlank = false;
+    *pbBlank = true;
+    for (uint32_t i = 0U; i < wSize; ++i) {
+        if (pchRead[i] != 0xFFU) {
+            *pbBlank = false;
             break;
         }
     }
+    if (*pbBlank) {
+        return MODUS_SUCCESS;
+    }
+    const uint16_t hwCrc = mstorage_CalculateCrc16(
+        pchRead, ptObj->hwStorageLength);
+    const uint16_t hwStored = (uint16_t)(pchRead[wSize - 2U] |
+                               ((uint16_t)pchRead[wSize - 1U] << 8U));
+    if (hwCrc != hwStored) {
+        MLOG(E, "MStorage: CRC mismatch, keeping RAM.\n");
+        return MODUS_EIO;
+    }
+    memcpy(ptObj->pchStorageStartAddr, pchRead, wSize);
+    ptThis->hwLastCrc = hwCrc;
+    ptThis->bRetrySave = false;
+    return MODUS_SUCCESS;
+}
 
-    if (bIsBlank) {
-        MLOG(W, "MStorage: Storage blank. Initializing defaults...\n");
-        mbase_EventPost(ptThis->ptBase->wId, Event_Storage);
-    } else {
-        uint16_t hwReadCrc = ptObj->pchStorageStartAddr[len];
-        hwReadCrc |= (uint16_t)(ptObj->pchStorageStartAddr[len + 1] << 8);
-
-        uint16_t hwCalcCrc = mstorage_CalculateCrc16(
-            ptObj->pchStorageStartAddr, len);
-
-        if (hwReadCrc == hwCalcCrc) {
-            ptThis->hwLastCrc = hwReadCrc;
-            MLOGF(I, "MStorage: Load Success, CRC: 0x%04X\n", hwReadCrc);
-        } else {
-            MLOGF(E, "MStorage: CRC Error! Calc: 0x%04X, Stored: 0x%04X\n", 
-                  hwCalcCrc, hwReadCrc);
+/** @brief Erase or replace a record and always relock after unlocking.
+ * @param ptThis Storage instance. @param bReset Leave Flash erased.
+ * @param hwCrc Payload checksum for a save, ignored on reset.
+ * @return MODUS_EINVAL for a lost operation, MODUS_EIO on Flash failure. */
+static int mstorage_Write(mstorage_t *ptThis, bool bReset, uint16_t hwCrc)
+{
+    const mstorage_data_t *ptObj = &ptThis->tStorageObject;
+    mdi_flash_t *ptFlash = ptObj->ptFlash;
+    const uint32_t wSize = (uint32_t)ptObj->hwStorageLength + 2U;
+    if (!mstorage_HasOps(ptFlash)) {
+        return MODUS_EINVAL;
+    }
+    if (ptThis->bLockFailed) {
+        /* An explicit command must restore a known state before any erase. */
+        if (mdi_flash_Lock(ptFlash) < 0) {
+            return MODUS_EIO;
+        }
+        ptThis->bLockFailed = false;
+    }
+    if (mdi_flash_Unlock(ptFlash) < 0) {
+        return MODUS_EIO;
+    }
+    int32_t nResult = mdi_flash_Erase(ptFlash, ptObj->wFlashAddr, wSize);
+    if (nResult >= 0 && !bReset) {
+        uint8_t *pchRam = ptObj->pchStorageStartAddr;
+        pchRam[wSize - 2U] = (uint8_t)(hwCrc & 0xFFU);
+        pchRam[wSize - 1U] = (uint8_t)(hwCrc >> 8U);
+        nResult = mdi_flash_Write(ptFlash, ptObj->wFlashAddr, pchRam, wSize);
+        if (nResult > 0 && nResult != (int32_t)wSize) {
+            nResult = MODUS_EIO;
         }
     }
+    const int32_t nLock = mdi_flash_Lock(ptFlash);
+    ptThis->bLockFailed = nLock < 0;
+    if (nResult < 0 || ptThis->bLockFailed) {
+        MLOGF(E, "MStorage: Flash update failed (%d/%d).\n",
+              (int)nResult, (int)nLock);
+        return MODUS_EIO;
+    }
 
+    if (!bReset) {
+        ptThis->hwLastCrc = hwCrc;
+        ptThis->bAutoSaveSuspended = false;
+    }
     return MODUS_SUCCESS;
+}
+
+/** @brief Run all RAM, CRC and Flash operations in foreground context.
+ * @param wObjectAddr Registered instance. @return Operation status. */
+static int mstorage_Run(uintptr_t wObjectAddr)
+{
+    mstorage_t *ptThis = (mstorage_t *)wObjectAddr;
+    if (ptThis == NULL) {
+        return MODUS_EINVAL;
+    }
+    const uint32_t wEvent = mbase_EventPend(&ptThis->tBase);
+    if (ptThis->bLockFailed &&
+        (wEvent & (Event_Storage | Event_ResetDefault)) == 0U) {
+        return ptThis->nLastError;
+    }
+    if ((wEvent & Event_ResetDefault) != 0U) {
+        /* A tick during erase can leave another check pending. It cannot
+         * cancel the reset, even if RAM changes before the next pass. */
+        ptThis->bAutoSaveSuspended = true;
+        ptThis->bRetrySave = false;
+        ptThis->nLastError = mstorage_Write(ptThis, true, 0U);
+        return ptThis->nLastError;
+    }
+
+    const bool bSave = (wEvent & Event_Storage) != 0U;
+    const bool bLoad = (wEvent & Event_GetData) != 0U;
+    const bool bCheck = (wEvent & MSTORAGE_CHECK_DIRTY) != 0U &&
+                        !ptThis->bAutoSaveSuspended && !bLoad;
+    if (bSave || bCheck) {
+        const mstorage_data_t *ptObj = &ptThis->tStorageObject;
+        const uint16_t hwCrc = mstorage_CalculateCrc16(
+            ptObj->pchStorageStartAddr, ptObj->hwStorageLength);
+        if (bSave || ptThis->bRetrySave || hwCrc != ptThis->hwLastCrc) {
+            ptThis->nLastError = mstorage_Write(ptThis, false, hwCrc);
+            /* Erase can succeed before a failed write of unchanged RAM. */
+            ptThis->bRetrySave = ptThis->nLastError != MODUS_SUCCESS;
+            if (ptThis->bRetrySave) {
+                return ptThis->nLastError;
+            }
+        }
+    }
+    if (bLoad) {
+        bool bBlank = false;
+        ptThis->nLastError = mstorage_Load(ptThis, &bBlank);
+        return ptThis->nLastError;
+    }
+    return MODUS_SUCCESS;
+}
+
+/** @brief Post a coalescing check every N ticks, independent of record size.
+ * @param wObjectAddr Registered storage instance. @return Post status. */
+static int mstorage_Clock(uintptr_t wObjectAddr)
+{
+    mstorage_t *ptThis = (mstorage_t *)wObjectAddr;
+    if (ptThis == NULL) {
+        return MODUS_EINVAL;
+    }
+    if (ptThis->hwStorageTimeOut == 0U) {
+        return MODUS_SUCCESS;
+    }
+    if (ptThis->wTimer > 1U) {
+        --ptThis->wTimer;
+        return MODUS_SUCCESS;
+    }
+    ptThis->wTimer = ptThis->hwStorageTimeOut;
+    return mbase_EventPost(ptThis->tBase.wId, MSTORAGE_CHECK_DIRTY);
+}
+
+static const modus_interface_t s_tInterface = {
+    .Run = mstorage_Run,
+    .Clock = mstorage_Clock,
+};
+
+/** @brief Publish a storage instance only after its initial Flash read.
+ * @param wObjectAddr Storage object. @param wObjectCfgAddr Configuration.
+ * @return Storage or registration status. */
+int mstorage_Init(uintptr_t wObjectAddr, uintptr_t wObjectCfgAddr)
+{
+    mstorage_t *ptThis = (mstorage_t *)wObjectAddr;
+    const mstorage_cfg_t *ptCfg = (const mstorage_cfg_t *)wObjectCfgAddr;
+    if (ptThis == NULL || ptCfg == NULL) {
+        return MODUS_EINVAL;
+    }
+
+    const uint32_t wId = ptCfg->wId == 0U ? MODUS_STORAGE : ptCfg->wId;
+    int32_t nRet = mbase_CanRegister(&ptThis->tBase, wId);
+    if (nRet != MODUS_SUCCESS) {
+        return nRet;
+    }
+
+    const mstorage_data_t *ptObj = ptCfg->ptStorageObject;
+    if (ptObj == NULL || ptObj->pchStorageStartAddr == NULL ||
+        ptObj->hwStorageLength == 0U ||
+        ptObj->wFlashAddr > UINT32_MAX - ptObj->hwStorageLength - 1U) {
+        return MODUS_EINVAL;
+    }
+    mdi_flash_t *ptFlash = ptObj->ptFlash != NULL ? ptObj->ptFlash :
+                           s_ptDefaultFlash;
+    if (ptFlash == NULL) {
+        return MODUS_ENODEV;
+    }
+
+    if (!mstorage_HasOps(ptFlash) || !mstorage_HasReadBuffer(ptCfg)) {
+        return MODUS_EINVAL;
+    }
+
+    ptThis->tStorageObject = *ptObj;
+    ptThis->tStorageObject.ptFlash = ptFlash;
+    ptThis->pchReadBuffer = ptCfg->pchReadBuffer;
+    ptThis->hwStorageTimeOut = ptCfg->hwStorageTimeOut;
+    ptThis->wTimer = ptCfg->hwStorageTimeOut;
+    ptThis->hwLastCrc = 0U;
+    ptThis->bAutoSaveSuspended = false;
+    ptThis->bRetrySave = false;
+    ptThis->bLockFailed = false;
+    bool bBlank = false;
+    ptThis->nLastError = mstorage_Load(ptThis, &bBlank);
+    if (ptThis->nLastError != MODUS_SUCCESS) {
+        if (ptThis->nLastError != MODUS_EIO) {
+            return ptThis->nLastError;
+        }
+        /* Do not silently replace a bad record with unchanged defaults. */
+        ptThis->hwLastCrc = mstorage_CalculateCrc16(
+            ptObj->pchStorageStartAddr, ptObj->hwStorageLength);
+    }
+
+    const modus_base_cfg_t tBaseCfg = {
+        .wId = wId,
+        .wParent = wObjectAddr,
+        .ptInterface = &s_tInterface,
+    };
+    nRet = mbase_Init(&ptThis->tBase, &tBaseCfg);
+    if (nRet == MODUS_SUCCESS && bBlank) {
+        return mbase_EventPost(wId, Event_Storage);
+    }
+    return nRet;
 }

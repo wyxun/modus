@@ -1,26 +1,25 @@
-#ifndef __GLOBAL_DEFINE_H__
-#define __GLOBAL_DEFINE_H__
+/**
+ * @file global_define.h
+ * @brief Common Modus result codes, events, identifiers and startup ABI.
+ * @author Modus contributors
+ * @date 2026-12-31
+ */
+#ifndef MODUS_GLOBAL_DEFINE_H
+#define MODUS_GLOBAL_DEFINE_H
 
-/*============================ MODUS VERSION ==================================*/
-/* MODUS_VERSION encodes the four-part release as {purpose, interface, major,
- * minor}; this candidate is 0.6.1.8. */
-#define GENERAL_PURPOSE                 0               //!< General purpose 
-#define MODUS_PURPOSE                    GENERAL_PURPOSE //!< MODUS purpose   
-#define MODUS_INTERFACE_VERSION          6               //!< MODUS interface version
-#define MODUS_MAJOR_VERSION              1               //!< MODUS major version
-#define MODUS_MINOR_VERSION              8               //!< MODUS patch/minor version
-
-#define MODUS_VERSION                 {                                         \
-                                        MODUS_PURPOSE,                          \
-                                        MODUS_INTERFACE_VERSION,                \
-                                        MODUS_MAJOR_VERSION,                    \
-                                        MODUS_MINOR_VERSION,                    \
-                                    }
-
-
-// Include necessary libraries
 #include <stdbool.h>
 #include <stdint.h>
+
+#define GENERAL_PURPOSE           0
+#define MODUS_PURPOSE             GENERAL_PURPOSE
+#define MODUS_INTERFACE_VERSION   7
+#define MODUS_MAJOR_VERSION       0
+#define MODUS_MINOR_VERSION       0
+
+#define MODUS_VERSION { MODUS_PURPOSE, MODUS_INTERFACE_VERSION, \
+                        MODUS_MAJOR_VERSION, MODUS_MINOR_VERSION }
+
+typedef int32_t modus_result_t;
 
 // Define types
 #define MODUS_ID_BASEOFFSET      8
@@ -34,7 +33,6 @@
 #define MODUS_ID_TIMER       7
 #define MODUS_ID_IO          8
 #define MODUS_ID_STORAGE     9
-#define MODUS_ID_BLM         10
 // SOFTWARE
 #define MODUS_ID_CLASS       100
 #define MODUS_ID_MOCK        101
@@ -43,7 +41,7 @@
 #define MODUS_SUCCESS        0
 #define MODUS_EPERM          -1
 #define MODUS_ENOENT         -2
-#define MODUS_ESRCH          -3  
+#define MODUS_ESRCH          -3
 #define MODUS_EINTR          -4
 #define MODUS_EIO            -5
 #define MODUS_ENXIO          -6
@@ -112,29 +110,23 @@ typedef enum {
 
 #define GET_OBJECT_POINT(OBJECT, ADDR)    (OBJECT *)(ADDR)
 
-// MBLINFO shared memory address
-#define MBLINFO_SHARED_ADDR     0x08002000
-#define MBLINFO_SHARED_SIZE     0x400       // 1KB
-#define MBLINFO_MAGIC           0x424C4946  // "BLIF"
+/* Each complete record follows its predecessor without linker padding. */
+#if defined(__linux__) && defined(__has_attribute)
+#if __has_attribute(retain)
+/* LLD --gc-sections need not retain auto-start/stop references. */
+#define MODUS_INIT_KEEP __attribute__((retain))
+#endif
+#endif
+#ifndef MODUS_INIT_KEEP
+#define MODUS_INIT_KEEP
+#endif
 
-#define MODUS_MBLINFO            ((MODUS_ID_BLM<<8)+1)
-
-/*============================ AUTO INIT =====================================*/
-#if defined(__clang__) || defined(__ARMCOMPILER_VERSION) || defined(__ARMCC_VERSION)
-  #if defined(__has_attribute)
-    #if __has_attribute(section)
-      #define INIT_SECTION __attribute__((section("init_infos"), used))
-    #else
-      #define INIT_SECTION __attribute__((section("init_infos"), used))
-    #endif
-  #else
-    /* assume section attribute exists on clang/armclang when __has_attribute is not available */
-    #define INIT_SECTION __attribute__((section("init_infos"), used))
-  #endif
-#elif defined(__GNUC__)
-  #define INIT_SECTION __attribute__((section("init_infos"), used))
+#if defined(__GNUC__) || defined(__clang__)
+#define INIT_SECTION MODUS_INIT_KEEP \
+    __attribute__((section("init_infos"), used, \
+                                    aligned(sizeof(uintptr_t))))
 #else
-  #define INIT_SECTION
+#error "Provide init_infos placement for this toolchain"
 #endif
 
 typedef int (*init_func_t)(uintptr_t wObjectAddr, uintptr_t wObjectCfgAddr);
@@ -144,12 +136,5 @@ typedef struct {
     uintptr_t wObjectAddr;
     uintptr_t wConfigAddr;
 } modus_init_info_t;
-
-#if defined(__riscv)
-#undef __disable_irq
-#define __disable_irq()   __asm__ __volatile__("csrc mstatus, 8")
-#undef __enable_irq
-#define __enable_irq()    __asm__ __volatile__("csrs mstatus, 8")
-#endif
 
 #endif

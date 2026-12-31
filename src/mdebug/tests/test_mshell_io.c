@@ -3,6 +3,7 @@
 #include "mdebug/util_debug.h"
 
 #include <assert.h>
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -25,9 +26,12 @@ const struct {
     uint8_t chMinor;
 } MODUSVersion = MODUS_VERSION;
 
-mlist_t *mbase_GetBaseList(void)
+static const modus_base_t *s_ptFirst = NULL;
+
+/** @brief Read the fake registry. @return Its first object or NULL. */
+const modus_base_t *mbase_First(void)
 {
-    return NULL;
+    return s_ptFirst;
 }
 
 int mbase_EventPost(uint32_t id, uint32_t event)
@@ -39,7 +43,13 @@ int mbase_EventPost(uint32_t id, uint32_t event)
 
 void util_debug_Printf(const char *format, ...)
 {
-    (void)format;
+    char line[128] = {0};
+    va_list args;
+    va_start(args, format);
+    const int size = vsnprintf(line, sizeof(line), format, args);
+    va_end(args);
+    assert(size >= 0 && (size_t)size < sizeof(line));
+    mshell_Write(line);
 }
 
 static unsigned fake_read(char *buffer, unsigned capacity)
@@ -89,6 +99,23 @@ static void feed_and_poll(const char *text, size_t length)
     }
 }
 
+/** @brief Check empty and populated lists without consuming events. */
+static void check_list(void)
+{
+    modus_base_t low = {.wId = 1U, .wEvent = 2U};
+    const modus_base_t high = {.wId = 4U, .wEvent = 8U, .ptNext = &low};
+    feed_and_poll("list\r", 5U);
+    assert(strstr(s_output, "No objects registered.\r\n") != NULL);
+
+    s_ptFirst = &high;
+    feed_and_poll("list\r", 5U);
+    assert(strstr(s_output, "MODUS objects:\r\n"
+                            "  id=0x4  event=0x8\r\n"
+                            "  id=0x1  event=0x2\r\n") != NULL);
+    assert(high.wEvent == 8U && low.wEvent == 2U);
+    s_ptFirst = NULL;
+}
+
 int main(void)
 {
     const mshell_io_t io = { fake_read, fake_write };
@@ -98,6 +125,7 @@ int main(void)
     assert(mshell_RegisterCmd((uintptr_t)&s_capture_command, 0U)
            == MODUS_SUCCESS);
     mshell_SetIO(&io);
+    check_list();
     feed_and_poll("capture\tone two\r\n", strlen("capture\tone two\r\n"));
     assert(s_handler_calls == 1U);
     assert(strcmp(s_last_args, "one two") == 0);

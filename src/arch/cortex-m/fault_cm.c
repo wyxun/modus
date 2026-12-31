@@ -1,9 +1,7 @@
 #include "mdebug_cm.h"
 #include "mdebug/util_debug.h"
 
-#if defined(__ARM_ARCH)
-
-#ifndef CORE_DEBUG_OVERRIDE_FAULT_HANDLER
+#if defined(MDEBUG_CM_FAULT_HANDLERS_ACTIVE)
 
 typedef struct {
     uint32_t wR0;
@@ -139,6 +137,7 @@ void UsageFault_Handler(void)
 __attribute__((used))
 void fault_common(const exception_frame_t *ptFrame, uint32_t wExcLR)
 {
+    (void)wExcLR;
     uint32_t wHfsr = SCB_HFSR;
     const char *pchType;
     if (wHfsr & 0x40000000) {
@@ -158,5 +157,4 @@ void fault_common(const exception_frame_t *ptFrame, uint32_t wExcLR)
     }
 }
 
-#endif /* CORE_DEBUG_OVERRIDE_FAULT_HANDLER */
-#endif /* defined(__ARM_ARCH) */
+#endif /* MDEBUG_CM_FAULT_HANDLERS_ACTIVE */

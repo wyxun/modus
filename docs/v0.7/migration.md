@@ -11,6 +11,10 @@
 - [ ] `mcoroutine_Init/Run/Insert` 的旧弱实现已退役。迁移实际任务到拥有其上下文的 Class 或 Driver。帧率固定的硬件业务仍由 ISR 驱动。
 - [ ] 保留 C11 日志标量和缓冲区转换，带格式字符串的调用用 `MLOGF`。没有 Shell 的构建单独验证仅日志模式。不要再使用 PLOOC 接口声明宏。
 
+- [ ] 移除 `riscv_shim.c`、`MODUS_NO_RISCV_SHIM` 和相关源码清单。旧文件包含返回常量的软浮点占位函数。使用与目标 ISA、ABI 匹配的 libc 及 libgcc 或 compiler-rt，`-nostdlib` 工程须显式提供需要的符号并检查 map。
+- [ ] 原全局 `this` 改用函数内的强类型对象指针。`modus.h` 不再提供或改写 `__disable_irq` 等 CMSIS 名称。需要临界区时按[接口约定](interfaces.md)保存、恢复原屏蔽状态。
+- [ ] 对照 ELF 检查每个异常入口仅有一个实现。板级覆盖宏必须全工程一致。架构调试模块只在非主机同时开启 Shell 与日志时由 `modus.mk` 加入。关闭时由板级提供必要的异常入口和处理逻辑。
+
 ## 二、时间与中断
 
 | V0.6 | V0.7 | 核对项 |
@@ -25,7 +29,7 @@
 | `__IRQ_SAFE`、原保存恢复接口 | `modus_irq_save/restore` | 先保存后恢复，提前返回也要覆盖，不得跨挂起点持有 |
 
 - [ ] Cortex-M 工程核查所有 `SysTick->CTRL`、`SysTick->VAL`、`HAL_SuspendTick`、`HAL_ResumeTick`、低功耗与重配频。必须保证独占读清标志、1 ms 内完成记账、所有可抢占记账的取时者同抢占级。M0 类缺少所需活动位时禁止更高优先级读者。
-- [ ] RISC-V 工程核查重载、计数方向和状态清除位置，避免两次确认同一拍。MDI 的 Raw Tick 读取仍是静态绑定，并保持与 MFOC 的时间单位一致。
+- [ ] RISC-V 工程核查重载、计数方向和状态清除位置，避免两次确认同一拍。CH592 删掉原入口写 `SysTick->SR = 0` 的语句，由 mtime 统一确认。MDI 的 Raw Tick 读取仍是静态绑定，并保持与 MFOC 的时间单位一致。
 - [ ] 在目标机按相位扫描验证跨零、pending 和 ISR 抢占。比较硬件触发到电流环入口、最晚 PWM 写入和退出，测得的 ISR 函数耗时不能替代入口等待时间。
 
 ## 三、Class、Driver 与消息
@@ -36,6 +40,12 @@
 - [ ] 原 `mbase_MessagePost/Pend` 使用借用的节点，改为 `mbase_MessagePostToRing/PendFromRing` 复制载荷。移除 `MODUS_MSG_*`、`message_t`、`message_item_t`。每条消息加 2 B 长度，整个 Ring 再留 1 B。满时由调用方处理退避或丢弃，不覆盖已入队数据。
 - [ ] `share_mem_t`、`mbase_ShareMemRead` 改成配置注入的强类型指针，显式指定所有者和生命周期。ISR 发送事件，消息只在前台处理。
 - [ ] 普通 Driver 只保留使用的能力。Start 从头开始，Stop 推进取消直至终态，失败锁存。Reset 先确认安全输出，成功后清故障。Class 用公开操作和状态快照管理 Driver。
+
+### 可选持久化
+
+- [ ] 旧 `mstorage_cfg_t` 重新编译。单实例可继续选择默认 ID，多实例指定唯一 ID、独立 RAM 和擦除范围。检查 Flash 五个回调、载荷与 CRC 预留、启动读取失败和重新上锁失败的处理。
+- [ ] 载荷超过 62 B 时提供独立的 `pchReadBuffer` 并设置 `wReadBufferSize` 至少为载荷长度加 2。RAM 镜像也需预留 CRC。详见[持久化接口](interfaces.md#mstorageh)。
+- [ ] 定时保存由 V0.6 的 N+1 拍改成 N 拍。关闭逐 Class Clock 后要由业务显式保存。检查重置时不会再次触发自动写入。
 
 ## 四、PT 迁移
 
@@ -49,7 +59,7 @@
 | 多分支手动回收 | 同步 `MPT_DEFER`、`MPT_ERRDEFER`，异步清理由 OP 自身处理 |
 
 - [ ] 旧 Driver 正值错误枚举不能直接强转。将错误映射成具体负数，只有进行中使用 `MPT_PENDING`。消息长度等正值先按各接口语义消费。
-- [ ] 每个活动流程独占上下文。不要把跨挂起局部量、栈地址作为下一轮的输入。函数不能在多个翻译单元中复制。每个词法块一个清理宏，嵌套资源逆序清理。
+- [ ] 每个活动流程独占上下文。不要把跨挂起局部量、栈地址作为下一轮的输入。函数不能在多个翻译单元中复制。每个词法块一个清理宏，嵌套资源逆序清理。带 DEFER 或 ERRDEFER 的 switch 分支必须单独加花括号。
 - [ ] 双实例分别启动，取消 A 时保持 B 运行，再次启动 A 从头计时。覆盖正常、超时、取消挂起、取消失败、清理顺序、重复 ID、队满和跨圈。
 
 ## 五、下游验收与回退

@@ -13,8 +13,10 @@
 #include "mdi/feature/soft_i2c_edges.h"
 #include "mdi/feature/soft_i2c_master.h"
 #include "mdi/feature/spi_eeprom_25xx.h"
+#if defined(MDI_TEST_STM32)
 #include "mdi/backend.h"
 #include "mdi/pwm.h"
+#endif
 
 extern volatile uint32_t test_a_in;
 extern volatile uint32_t test_a_out;
@@ -85,6 +87,7 @@ MDI_INLINE mdi_tick_t test_raw_tick_tick_Now(void)
     return test_raw_tick_counter;
 }
 
+#if defined(MDI_TEST_STM32)
 /* Logical bit, physical bit, logical inversion. */
 #define LED_PINS(X, V, ...) X(V, 0, 6, 1)
 #define DATA_A_PINS(X, V, ...) X(V, 0, 1, 0) X(V, 1, 7, 0)
@@ -115,14 +118,77 @@ MDI_STM32_IO_BIND_CAPS(sensor_scl, 1, SCL_PORTS,
 MDI_STM32_IO_BIND_CAPS(sensor_sda, 1, SDA_PORTS,
                        MDI_IO_CAP_INPUT | MDI_IO_CAP_OUTPUT |
                        MDI_IO_CAP_OPEN_DRAIN)
+#define EEPROM_CS_PINS(X, V, ...) X(V, 0, 3, 0)
+#define EEPROM_CS_PORTS(X, V) X(V, test_a_in, test_a_out, EEPROM_CS_PINS)
+MDI_STM32_IO_BIND(eeprom_cs, 1, EEPROM_CS_PORTS)
+
+#else
+/* Minimal IO operations for the portable features. The physical pin mapping
+ * and split-port writes above are exercised with the real STM32 provider. */
+enum {
+    led_io_caps = MDI_IO_CAP_OUTPUT | MDI_IO_CAP_INPUT,
+    sensor_scl_io_width = 1, sensor_sda_io_width = 1,
+    sensor_scl_io_caps = MDI_IO_CAP_INPUT | MDI_IO_CAP_OUTPUT |
+                         MDI_IO_CAP_OPEN_DRAIN,
+    sensor_sda_io_caps = sensor_scl_io_caps
+};
+
+MDI_INLINE void led_io_Write(uint32_t wValue)
+{
+    test_a_out = (wValue & 1U) != 0U ? (1U << 22U) : (1U << 6U);
+}
+
+MDI_INLINE uint32_t led_io_Read(void)
+{
+    return ((test_a_in >> 6U) & 1U) ^ 1U;
+}
+
+MDI_INLINE uint32_t input_only_io_Read(void)
+{
+    return (test_a_in >> 4U) & 1U;
+}
+
+MDI_INLINE void output_only_io_Write(uint32_t wValue)
+{
+    test_a_out = (wValue & 1U) << 5U;
+}
+
+MDI_INLINE void data_io_WriteMasked(uint32_t wMask, uint32_t wValue)
+{
+    const uint32_t wBits = wMask & 0xFU;
+    test_a_out = (test_a_out & ~wBits) | (wValue & wBits);
+}
+
+MDI_INLINE void sensor_scl_io_Write(uint32_t wValue)
+{
+    test_b_out = (wValue & 1U) != 0U ? (1U << 8U) : (1U << 24U);
+}
+
+MDI_INLINE uint32_t sensor_scl_io_Read(void)
+{
+    return (test_b_in >> 8U) & 1U;
+}
+
+MDI_INLINE void sensor_sda_io_Write(uint32_t wValue)
+{
+    test_b_out = (wValue & 1U) != 0U ? (1U << 7U) : (1U << 23U);
+}
+
+MDI_INLINE uint32_t sensor_sda_io_Read(void)
+{
+    return (test_b_in >> 7U) & 1U;
+}
+
+MDI_INLINE void eeprom_cs_io_Write(uint32_t wValue)
+{
+    test_a_out = (wValue & 1U) != 0U ? (1U << 3U) : (1U << 19U);
+}
+#endif
+
 MDI_SOFT_I2C_EDGES_BIND(sensor_bus, sensor_scl, sensor_sda)
 MDI_INLINE void test_i2c_delay(void) { }
 MDI_SOFT_I2C_MASTER_BIND(sensor_i2c, sensor_bus, test_i2c_delay, 5U, 8U)
 MDI_I2C_REG8_BIND(sensor_reg, sensor_i2c, 0x36U)
-
-#define EEPROM_CS_PINS(X, V, ...) X(V, 0, 3, 0)
-#define EEPROM_CS_PORTS(X, V) X(V, test_a_in, test_a_out, EEPROM_CS_PINS)
-MDI_STM32_IO_BIND(eeprom_cs, 1, EEPROM_CS_PORTS)
 
 MDI_INLINE mdi_status_t eeprom_spi_spi_Transfer(
     const mdi_spi_transfer_t *ptTransfer)
@@ -228,6 +294,7 @@ MDI_PWM_REG_BIND(buzzer, BUZZER_CHANNELS)
     X(v, test_ccr[1], test_timer.ARR)                                            \
     X(w, test_ccr[2], test_timer.ARR)
 MDI_PWM_REG_BIND(variable, VARIABLE_CHANNELS)
+#if defined(MDI_TEST_STM32)
 MDI_STM32_PWM_TIMING_BIND(variable, &test_timer, 170000000U, 2U,                 \
                           VARIABLE_CHANNELS)
 MDI_STM32_PWM_CYCLE_BIND(variable, &test_timer, 2U, VARIABLE_CHANNELS)
@@ -235,5 +302,30 @@ MDI_STM32_PWM_LIFECYCLE_FAULT_BIND(
     variable, &test_timer, test_timer.BDTR, 0x8000U,
     test_pwm_fault_latched != 0U, test_pwm_fault_source != 0U,
     test_pwm_fault_latched = 0U)
+#else
+/* Record normalized duty unchanged to check the FOC composition separately
+ * from the STM32 timer's Q16-to-tick conversion and update policy. */
+typedef struct {
+    uint32_t u;
+    uint32_t v;
+    uint32_t w;
+} MDI_PWM_DutyFrame(variable);
+
+MDI_INLINE mdi_status_t variable_pwm_SetDuty(
+    const MDI_PWM_DutyFrame(variable) *ptDuty)
+{
+    if (ptDuty == NULL) { return MDI_INVALID; }
+    test_ccr[0] = ptDuty->u;
+    test_ccr[1] = ptDuty->v;
+    test_ccr[2] = ptDuty->w;
+    return MDI_OK;
+}
+
+MDI_INLINE mdi_status_t variable_pwm_Commit(void)
+{
+    test_timer.EGR = 1U;
+    return MDI_OK;
+}
+#endif
 MDI_FOC_BIND(test_cycle, triggered_current, variable)
 #endif

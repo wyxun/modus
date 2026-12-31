@@ -3,6 +3,7 @@
 #include <string.h>
 #include "mshell.h"
 #include "mbase.h"
+#include "arch/interrupt.h"
 #include "global_define.h"
 #include "mdebug/util_debug.h"
 
@@ -94,28 +95,39 @@ static void cmd_ver(const char *args)
 
 /*============================ BUILTIN: list =================================*/
 
+/**
+ * @brief Snapshot flags without consuming events or masking output.
+ * @param ptBase Published object.
+ * @return Current flags, which may change after this read.
+ */
+static uint32_t mshell_PeekEvents(const modus_base_t *ptBase)
+{
+    if (__atomic_always_lock_free(sizeof(ptBase->wEvent), 0)) {
+        return __atomic_load_n(&ptBase->wEvent, __ATOMIC_RELAXED);
+    }
+    const modus_irq_state_t wMask = modus_irq_save();
+    const uint32_t wEvent = ptBase->wEvent;
+    modus_irq_restore(wMask);
+    return wEvent;
+}
+
+/**
+ * @brief Show registered objects in dispatch order.
+ * @param args Unused.
+ */
 static void cmd_list(const char *args)
 {
     (void)args;
-    mlist_t *ptList = mbase_GetBaseList();
-    if (ptList == NULL || ptList->wNumberOfItems == 0) {
+    const modus_base_t *ptBase = mbase_First();
+    if (ptBase == NULL) {
         mshell_Write("No objects registered.\r\n");
         return;
     }
     mshell_Write("MODUS objects:\r\n");
-    for (mlist_item_t *ptItem = ptList->tListEnd.ptPrevious;
-         ptItem != &ptList->tListEnd;
-         ptItem = ptItem->ptPrevious) {
-        modus_base_t *ptBase = (modus_base_t *)ptItem->pvOwner;
-        if (ptBase == NULL) continue;
-        const uint32_t wEvent = __atomic_always_lock_free(sizeof(uint32_t), 0)
-            ? __atomic_load_n(&ptBase->wEvent, __ATOMIC_RELAXED)
-            : ptBase->wEvent;
-        util_debug_Printf(
-            "  id=0x%x  event=0x%x\r\n",
-            (unsigned)ptBase->wId,
-            (unsigned)wEvent
-        );
+    for (; ptBase != NULL; ptBase = ptBase->ptNext) {
+        const uint32_t wEvent = mshell_PeekEvents(ptBase);
+        util_debug_Printf("  id=0x%x  event=0x%x\r\n",
+                          (unsigned)ptBase->wId, (unsigned)wEvent);
     }
 }
 

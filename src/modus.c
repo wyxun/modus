@@ -1,257 +1,200 @@
-#include <stdint.h>
+/**
+ * @file modus.c
+ * @brief One-shot class startup and fixed-order cooperative dispatch.
+ * @author Modus contributors
+ * @date 2026-12-31
+ */
 #include "modus.h"
+#include "mbase_internal.h"
 #if MSHELL_ENABLE
-#   include "mdebug/mshell.h"
+#include "mdebug/mshell.h"
 #endif
 #if MWAVEFORM_ENABLE
-#   include "mdebug/mwaveform.h"
+#include "mdebug/mwaveform.h"
+extern void mwaveform_Default_Step_Callback(void);
 #endif
 
-/* mstorage 可选模块附着点：
- * 当 mstorage.c 未加入编译时，此 weak 定义生效 —— no-op。
- * 当 mstorage.c 已加入编译时，其内部的强定义自动覆盖此 stub。 */
+#ifndef MODUS_CLASS_CLOCK_ENABLE
+#define MODUS_CLASS_CLOCK_ENABLE 1
+#endif
+
+#if MSTORAGE_ENABLE
+extern void mstorage_SetDefaultFlash(void *ptFlash);
+#else
 __attribute__((weak)) void mstorage_SetDefaultFlash(void *ptFlash)
 {
-    (void)ptFlash; /* mstorage not included in this build */
+    (void)ptFlash;
 }
-
-/* Board projects override these no-op hooks from their peripheral/mdi layer.
- * Keeping the weak defaults here lets generic MODUS targets link unchanged. */
-__attribute__((weak)) void mdi_Init(void)
-{
-}
-
-__attribute__((weak)) void mdi_Service(void)
-{
-}
-
-__attribute__((weak)) void mdi_Clock(void)
-{
-}
-
-#ifdef LINUX_POSIX
-#include <stdio.h>
 #endif
 
-// MODUS version static structure is defined using macros from global_define.h
+#if !defined(MODUS_EXTERNAL_MDI) || !MODUS_EXTERNAL_MDI
+__attribute__((weak)) void mdi_Init(void) {}
+__attribute__((weak)) void mdi_Service(void) {}
+__attribute__((weak)) void mdi_Clock(void) {}
+#endif
+
 const struct {
-    uint8_t chPurpose;          //!< software framework purpose
-    uint8_t chInterface;        //!< interface version
-    uint8_t chMajor;            //!< major version
-    uint8_t chMinor;            //!< minor version
+    uint8_t chPurpose;
+    uint8_t chInterface;
+    uint8_t chMajor;
+    uint8_t chMinor;
 } MODUSVersion = MODUS_VERSION;
 
-static bool s_bModusInit = false;
+enum {
+    MODUS_COLD,
+    MODUS_STARTING,
+    MODUS_READY
+};
 
-/* GNU ld style (weak) */
-extern const modus_init_info_t __start_init_infos[] __attribute__((weak));
-extern const modus_init_info_t __stop_init_infos[]  __attribute__((weak));
+/* A single foreground writer publishes the immutable list to local ISRs.
+ * A compiler fence also works on M0 without a libatomic dependency. */
+static volatile uint32_t s_wState = MODUS_COLD;
 
-#ifdef __ARMCC_VERSION
-/* Keil/armlink style symbols (objects) */
+#if defined(__ARMCC_VERSION) || defined(__ARMCOMPILER_VERSION)
 extern const uint8_t Image$$init_infos$$Base;
 extern const uint8_t Image$$init_infos$$Limit;
+#define MODUS_TABLE_BEGIN ((uintptr_t)&Image$$init_infos$$Base)
+#define MODUS_TABLE_END   ((uintptr_t)&Image$$init_infos$$Limit)
+#else
+/* Byte symbols preserve the alignment check even under LTO. */
+extern const uint8_t __start_init_infos[] __attribute__((weak));
+extern const uint8_t __stop_init_infos[] __attribute__((weak));
+#define MODUS_TABLE_BEGIN ((uintptr_t)__start_init_infos)
+#define MODUS_TABLE_END   ((uintptr_t)__stop_init_infos)
 #endif
 
 /**
- * Function: modus_Init
- * ----------------------------
- * This function initializes the MODUS framework. It initializes the MODUS storage and coroutine, 
- * and prints the MODUS version.
- *
- * Parameters: 
- * ptModus: A pointer to the MODUS structure.
- *
- * Returns: 
- * None
+ * @brief Guard a live object against a second initializer overwriting it.
+ * @param info One immutable descriptor from the linker table.
+ * @return Registration status or the callback's negative error.
  */
-void modus_Init(modus_t *ptModus)
+static modus_result_t _modus_InitOne(const modus_init_info_t *info)
 {
-    if (ptModus == NULL) {
-        MLOG(E, "Error: ptModus is NULL.\n");
-        return;
+    /* Shell descriptors have a command object but no configuration. */
+    if (info->pfcnInitFunc == NULL || info->wObjectAddr == 0U) {
+        return MODUS_EINVAL;
+    }
+    for (const modus_base_t *it = mbase_First(); it; it = it->ptNext) {
+        if (it->wParent == info->wObjectAddr) {
+            return MODUS_EBUSY;
+        }
+    }
+    const int rc = info->pfcnInitFunc(info->wObjectAddr, info->wConfigAddr);
+    if (rc != MODUS_SUCCESS) {
+        mbase_DiscardInit(info->wObjectAddr);
+        return rc < 0 ? rc : MODUS_EFAIL;
+    }
+    return MODUS_SUCCESS;
+}
+
+/** @brief Initialize all complete records and retain the first error.
+ *  @return Zero for an absent optional table, EINVAL for bad boundaries. */
+static modus_result_t _modus_InitTable(void)
+{
+    const uintptr_t begin = MODUS_TABLE_BEGIN;
+    const uintptr_t end = MODUS_TABLE_END;
+    if (begin > end || (begin == 0U && end != 0U) ||
+        begin % _Alignof(modus_init_info_t) != 0U ||
+        (end - begin) % sizeof(modus_init_info_t) != 0U) {
+        return MODUS_EINVAL;
     }
 
-    /* Board state is ready before logging and business object Init. */
-    mdi_Init();
+    modus_result_t status = MODUS_SUCCESS;
+    for (uintptr_t addr = begin; addr < end;
+         addr += sizeof(modus_init_info_t)) {
+        const modus_init_info_t *info = (const modus_init_info_t *)addr;
+        const modus_result_t rc = _modus_InitOne(info);
+        if (rc != MODUS_SUCCESS) {
+            if (status == MODUS_SUCCESS) {
+                status = rc;
+            }
+            MLOGF(E, "init[%u] obj=%p err=%d\r\n",
+                  (unsigned)((addr - begin) / sizeof(*info)),
+                  (void *)info->wObjectAddr, (int)rc);
+        }
+    }
+    return status;
+}
 
+/** @copydoc modus_Init */
+modus_result_t modus_Init(modus_t *ptModus)
+{
+    if (ptModus == NULL) {
+        return MODUS_EINVAL;
+    }
+    if (s_wState != MODUS_COLD) {
+        return MODUS_EBUSY;
+    }
+    s_wState = MODUS_STARTING;
+    mdi_Init();
     MLOG(I, "MODUS VERSION :");
-    MLOG(I, (uint8_t *)&MODUSVersion, 4);
+    MLOG(I, (const uint8_t *)&MODUSVersion, 4);
     MLOG(I, "\n");
 
     mstorage_SetDefaultFlash(ptModus->ptAppFlash);
-
-    const modus_init_info_t *ptStart = __start_init_infos;
-    const modus_init_info_t *ptStop = __stop_init_infos;
-#ifdef __ARMCC_VERSION
-    if (ptStart == NULL || ptStop == NULL || ptStart >= ptStop) {
-        /* armlink exposes the table boundaries as object addresses. */
-        ptStart = (const modus_init_info_t *)&Image$$init_infos$$Base;
-        ptStop = (const modus_init_info_t *)&Image$$init_infos$$Limit;
-    }
-#endif
-
-    /* A declined registration must not silence later diagnostics or services. */
-    if (ptStart != NULL && ptStop != NULL) {
-        for (const modus_init_info_t *ptInfo = ptStart; ptInfo < ptStop;
-             ++ptInfo) {
-            if (ptInfo->pfcnInitFunc == NULL) {
-                continue;
-            }
-            const int iResult = ptInfo->pfcnInitFunc(ptInfo->wObjectAddr,
-                                                     ptInfo->wConfigAddr);
-            if (iResult != MODUS_SUCCESS) {
-                MLOGF(E, "init[%u] obj=%p err=%d\r\n",
-                      (unsigned)(ptInfo - ptStart),
-                      (void *)ptInfo->wObjectAddr, iResult);
-            }
-        }
-    }
-
-    // Initialize coroutine
-    mcoroutine_Init();
-    // Print list information
+    const modus_result_t status = _modus_InitTable();
+    mbase_Seal();
     mbase_DebugListBase();
-    /* Mark framework as initialized so modus_Clock will execute callbacks */
-    s_bModusInit = true;
+    __atomic_signal_fence(__ATOMIC_RELEASE);
+    s_wState = MODUS_READY;
+    return status;
 }
 
-/**
- * Function: modus_Run
- * ----------------------------
- * This function runs the MODUS framework. It traverses the list of objects, and
- * for each object, it calls the object's Run function.
- *
- * Parameters: 
- * None
- *
- * Returns: 
- * None
- */
+/** @copydoc modus_Run */
 void modus_Run(void)
 {
-    // read point only
-    mlist_t *const ptListObject = mbase_GetBaseList();
-
-    // Check if the list object is NULL
-    if (ptListObject == NULL) {
-        MLOG(E, "Error: ptListObject is NULL.\n");
+    if (s_wState != MODUS_READY) {
         return;
     }
-
+    __atomic_signal_fence(__ATOMIC_ACQUIRE);
     mdi_Service();
-
-    // read value only
-    const mlist_item_t *ptListItemDes;
-    modus_base_t *ptBaseDes;
-
-    for (ptListItemDes = ptListObject->tListEnd.ptPrevious;                     \
-                ptListItemDes != &ptListObject->tListEnd;                       \
-            ptListItemDes = ptListItemDes->ptPrevious) {
-        ptBaseDes = ptListItemDes->pvOwner;
-
-        // Check if the base descriptor is NULL
-        if (NULL == ptBaseDes) {
-            MLOG(E, "Error: ptBaseDes is NULL.\n");
-            return;
-        }
-
-        // Check if the function interface is NULL
-        if (NULL == ptBaseDes->pFcnInterface) {
-            MLOG(E, "Error: ptBaseDes->pFcnInterface is NULL.\n");
-            return;
-        }
-
-        ptBaseDes->pFcnInterface->Run(ptBaseDes->wParent);
+    for (const modus_base_t *it = mbase_First(); it; it = it->ptNext) {
+        /* Each class retains its own fault and decides when to restart. */
+        (void)it->ptInterface->Run(it->wParent);
     }
-
-    mcoroutine_Run();
 #if MSHELL_ENABLE
-    mshell_Poll();          /* 调试 shell 轮询 */
+    mshell_Poll();
 #endif
 #if MWAVEFORM_ENABLE
-    mwaveform.Poll();       /* 波形采集轮询 */
+    mwaveform.Poll();
 #endif
 }
 
-
-
-/**
- * Function: modus_Clock
- * ----------------------------
- * This function calls the Clock function of each object in the MODUS framework. 
- * It traverses the list of objects, and for each object, it calls the object's 
- * Clock function.
- * 
- * Parameters: 
- * None
- *
- * Returns: 
- * None
- */
+/** @copydoc modus_Clock */
 void modus_Clock(void)
 {
-    // read point only
-    mlist_t *const ptListObject = mbase_GetBaseList();
-    
-    if(false == s_bModusInit)
-        return;
-    
-    // Check if the list object is NULL
-    if (NULL == ptListObject) {
-        MLOG(E, "Error: ptListObject is NULL.\n");
+    if (s_wState != MODUS_READY) {
         return;
     }
-
+    __atomic_signal_fence(__ATOMIC_ACQUIRE);
     mdi_Clock();
-
-    // read value only
-    const mlist_item_t *ptListItemDes;
-    modus_base_t *ptBaseDes;
-
-    for (ptListItemDes = ptListObject->tListEnd.ptPrevious;                     \
-            ptListItemDes != &ptListObject->tListEnd;                           \
-            ptListItemDes = ptListItemDes->ptPrevious) {
-        ptBaseDes = ptListItemDes->pvOwner;
-
-        // Check if the base descriptor is NULL
-        if (NULL == ptBaseDes) {
-            MLOG(E, "Error: ptBaseDes is NULL.\n");
-            return;
+#if MODUS_CLASS_CLOCK_ENABLE
+    for (const modus_base_t *it = mbase_First(); it; it = it->ptNext) {
+        if (it->ptInterface->Clock != NULL) {
+            (void)it->ptInterface->Clock(it->wParent);
         }
-
-        // Check if the function interface is NULL
-        if (ptBaseDes->pFcnInterface == NULL) {
-            MLOG(E, "Error: ptBaseDes->pFcnInterface is NULL.\n");
-            return;
-        }
-
-        ptBaseDes->pFcnInterface->Clock(ptBaseDes->wParent);
     }
-    
+#endif
 #if MWAVEFORM_ENABLE
-    extern void mwaveform_Default_Step_Callback(void);
     mwaveform_Default_Step_Callback();
 #endif
 }
 
-/**
- * Function: assert_failed
- * ----------------------------
- * This function is called when an assertion fails. It prints an error message, 
- * including the file where the assertion failed and the line number of the failure.
- *
- * Parameters: 
- * file: The file where the assertion failed.
- * line: The line number of the assertion failure.
- *
- * Returns: 
- * None. This function enters an infinite loop after printing the error message.
- */
+#ifndef __NO_USE_ASSERT
+/** @brief Default assertion failure hook. Boards may supply a strong override.
+ *  @param file Calling source file.
+ *  @param line Calling source line. */
+#if !defined(_WIN32)
+/* GNU PE cannot resolve weak definitions from another translation unit. */
+__attribute__((weak))
+#endif
 void assert_failed(char *file, uint32_t line)
 {
     (void)file;
     (void)line;
-    MLOGF(E, "assert failed--> %s on line: %u\n", file, (unsigned)line);
-    while(1);
+    MLOGF(E, "assert failed in %s at line %u\r\n", file, (unsigned)line);
+    for (;;) {
+        /* Stop at the fault instead of returning to invalid state. */
+    }
 }
+#endif
