@@ -1,72 +1,73 @@
+/**
+ * @file    mringbuf.h
+ * @brief   Fixed-storage byte ring for one producer and one consumer.
+ * @author  Modus contributors
+ * @date    2026-12-31
+ */
 #ifndef __MODUS_MRINGBUF_H__
 #define __MODUS_MRINGBUF_H__
 
 #include <stdint.h>
 #include <stdbool.h>
 
-/*============================ MACROS ========================================*/
-
-/*============================ TYPES =========================================*/
-
 /**
- * @brief High performance SPSC lock-free ring buffer
+ * @brief Single-core ISR/foreground byte stream.
+ * @note Serialize each side independently. The producer owns Write and
+ *       WriteBulk. The consumer owns Read, ReadBulk and PeekBulk. Keep
+ *       the object naturally aligned and all storage in ordinary RAM.
+ *       Both sides may query counts. Do not modify live cursors, read or
+ *       write the backing store directly, or use this for DMA or SMP.
  */
 typedef struct {
     uint8_t             *pchBuffer;
-    volatile uint16_t    hwHead;    /* Write pointer */
-    volatile uint16_t    hwTail;    /* Read pointer */
-    uint16_t             hwSizeMask;/* length - 1, length must be 2^n */
+    volatile uint16_t    hwHead;
+    volatile uint16_t    hwTail;
+    uint16_t             hwSizeMask;
 } mringbuf_t;
 
-/*============================ PROTOTYPES ====================================*/
-
 /**
- * @brief Initialize ring buffer
- * @param ptRB Pointer to ring buffer structure
- * @param pchBuf Pointer to data buffer
- * @param hwLen Length of buffer, MUST be power of 2
- * @return int MODUS_SUCCESS on success, MODUS_EINVAL if hwLen is not power of 2
+ * @brief Initialize before enabling either owner.
+ * @param ptRB Queue object.
+ * @param pchBuf Dedicated storage valid for the queue's lifetime.
+ * @param hwLen Power of two in bytes. One byte remains reserved.
+ * @return MODUS_SUCCESS or MODUS_EINVAL for a bad size or NULL pointer.
  */
 int mringbuf_Init(mringbuf_t *ptRB, uint8_t *pchBuf, uint16_t hwLen);
 
-/**
- * @brief Write a byte to ring buffer
- * @return uint16_t Number of bytes written (0 or 1)
- */
+/** @brief Append one byte.
+ * @param ptRB Initialized queue. @param chByte Byte to append.
+ * @return One on success, zero when full. */
 uint16_t mringbuf_Write(mringbuf_t *ptRB, uint8_t chByte);
 
-/**
- * @brief Read a byte from ring buffer
- * @return uint16_t Number of bytes read (0 or 1)
- */
+/** @brief Take the oldest byte.
+ * @param ptRB Initialized queue. @param pchByte Output, NULL to discard.
+ * @return One on success, zero when empty. */
 uint16_t mringbuf_Read(mringbuf_t *ptRB, uint8_t *pchByte);
 
-/**
- * @brief Bulk write to ring buffer
- * @return uint16_t Number of bytes successfully written
- */
-uint16_t mringbuf_WriteBulk(mringbuf_t *ptRB, const uint8_t *pchData, uint16_t hwLen);
+/** @brief Append as many bytes as fit and publish them together.
+ * @param ptRB Initialized queue. @param pchData Non-overlapping source.
+ * @param hwLen Requested length. @return Bytes copied, zero for NULL. */
+uint16_t mringbuf_WriteBulk(mringbuf_t *ptRB, const uint8_t *pchData,
+                             uint16_t hwLen);
 
-/**
- * @brief Bulk read from ring buffer
- * @return uint16_t Number of bytes successfully read
- */
-uint16_t mringbuf_ReadBulk(mringbuf_t *ptRB, uint8_t *pchData, uint16_t hwLen);
+/** @brief Take up to the requested number of bytes.
+ * @param ptRB Initialized queue. @param pchData Output, NULL to discard.
+ * @param hwLen Maximum length. @return Bytes copied or discarded. */
+uint16_t mringbuf_ReadBulk(mringbuf_t *ptRB, uint8_t *pchData,
+                            uint16_t hwLen);
 
-/**
- * @brief Peek data from ring buffer without moving tail
- * @return uint16_t Number of bytes successfully peeked
- */
-uint16_t mringbuf_PeekBulk(mringbuf_t *ptRB, uint8_t *pchData, uint16_t hwLen);
+/** @brief Inspect queued bytes without consuming them.
+ * @param ptRB Initialized queue. @param pchData Output, NULL to count.
+ * @param hwLen Maximum length. @return Bytes copied or counted. */
+uint16_t mringbuf_PeekBulk(mringbuf_t *ptRB, uint8_t *pchData,
+                            uint16_t hwLen);
 
-/**
- * @brief Get used space in bytes
- */
+/** @brief Sample queue occupancy.
+ * @param ptRB Initialized queue. @return Unread bytes in this snapshot. */
 uint16_t mringbuf_GetUsed(mringbuf_t *ptRB);
 
-/**
- * @brief Get free space in bytes
- */
+/** @brief Sample available capacity.
+ * @param ptRB Initialized queue. @return Writable bytes in this snapshot. */
 uint16_t mringbuf_GetFree(mringbuf_t *ptRB);
 
 #endif /* __MODUS_MRINGBUF_H__ */

@@ -22,7 +22,8 @@ def main():
         return
     for script in ("tests/test_mtime.py", "tests/test_mpt.py",
                    "tests/test_message_ring.py", "src/tests/run_mbase_events.py",
-                   "tests/test_mstorage.py", "tests/test_rtt.py",
+                   "tests/test_mstorage.py", "tests/test_mringbuf.py",
+                   "tests/test_rtt.py",
                    "src/mdebug/tests/run_tests.py", "src/mdi/tests/run_tests.py",
                    "tests/test_build.py"):
         args = sys.argv[1:] if script == "tests/test_mpt.py" else []
