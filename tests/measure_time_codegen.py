@@ -1,4 +1,4 @@
-"""Report Cortex-M4 object and linked time-path code size, never cycle counts."""
+"""Report Cortex-M4 timer and PT wait code size, never cycle counts."""
 
 import argparse
 from collections import Counter
@@ -15,6 +15,7 @@ CFLAGS = ["-std=gnu11", "-fno-lto", "-ffunction-sections", "-fdata-sections",
           "-D__NO_USE_ASSERT", "-D__NO_USE_LOG__", "-DMSHELL_ENABLE=0",
           "-DMWAVEFORM_ENABLE=0"]
 OLD_HOOK = "perfc_port_insert_to_system_timer_insert_ovf_handler"
+WAIT_COUNT = 128
 
 # Link-only entry points. The board owns the running 1 kHz SysTick.
 # The size probes are measured in the object, then discarded by --gc-sections.
@@ -42,6 +43,43 @@ uint64_t probe_init(void) {
     return ticks + mtime_Now();
 }
 #endif
+"""
+
+
+# One timed operation per task. A completed task restarts at the next scan.
+# Both versions use the same out-of-line entry and independent, aligned slots.
+WAIT_FIXTURE = """
+#include <stddef.h>
+#ifdef BASELINE
+#include "perfc_task_pt.h"
+#define WAIT_PENDING fsm_rt_on_going
+typedef struct { uint8_t pc; int64_t start; } wait_slot_t;
+__attribute__((noinline)) int32_t wait_step(wait_slot_t *slot) {
+    PERFC_PT_BEGIN(slot->pc)
+        PERFC_PT_DELAY_MS(10, &slot->start);
+    PERFC_PT_END()
+    return fsm_rt_cpl;
+}
+#else
+#include "mpt.h"
+#define WAIT_PENDING MPT_PENDING
+typedef mpt_t wait_slot_t;
+MPT_TASK mpt_result_t wait_step(wait_slot_t *slot) {
+    MPT(slot) {
+        MPT_DELAY(MTIME_MS(10));
+        MPT_FINISH();
+    }
+}
+#endif
+
+wait_slot_t wait_slots[WAIT_COUNT];
+uint32_t wait_scan(void) {
+    uint32_t pending = 0;
+    for (unsigned i = 0; i < WAIT_COUNT; ++i) {
+        pending += wait_step(&wait_slots[i]) == WAIT_PENDING;
+    }
+    return pending;
+}
 """
 
 
@@ -80,8 +118,9 @@ def time_paths(elf, roots):
     listing = run("llvm-objdump", "-td", "--no-show-raw-insn", elf)
     bounds = re.findall(r"^([0-9a-f]+) .*?\bF\s+\.text\s+([0-9a-f]+)\s+(?:\.hidden )?(\S+)$",
                         listing, re.M)
+    # Thumb literal pools can start with a hex byte that looks like a mnemonic.
     instructions = [(int(pc, 16), asm) for pc, asm in re.findall(
-        r"^\s*([0-9a-f]+):\s+([a-z].*)$", listing, re.M)]
+        r"^\s*([0-9a-f]+):\s+([a-z].*)$", listing, re.M) if ".word" not in asm]
     sizes, bodies, calls = {}, {}, {}
     for pc, size, name in bounds:
         start = int(pc, 16) & ~1
@@ -149,6 +188,15 @@ def measure(root, old):
         print("time objects (bytes):", totals(sections(*objects)))
         fixture = work / "probe.c"
         fixture.write_text(FIXTURE, encoding="utf-8")
+        wait_source = work / "wait.c"
+        wait_source.write_text(WAIT_FIXTURE, encoding="utf-8")
+        # The old macro selects its explicit timestamp with a comma expression.
+        wait_flags = ["-Wno-unused-value"] if old else []
+        wait = compile_object(wait_source, f"-DWAIT_COUNT={WAIT_COUNT}", *wait_flags)
+        slots = sections(wait)[".bss.wait_slots"]
+        if not slots or slots % WAIT_COUNT:
+            raise SystemExit("Unexpected wait array layout")
+        print(f"10 ms waits: {slots // WAIT_COUNT} B per slot, {slots} B for {WAIT_COUNT}")
         runtime = Path(run("clang", *TARGET, "--print-libgcc-file-name").strip())
         if old and not runtime.is_file():
             raise SystemExit(f"Missing Arm target builtins: {runtime}")
@@ -157,12 +205,18 @@ def measure(root, old):
         for mhz in (170, 200):
             probe = compile_object(fixture, f"-DCLOCK_HZ={mhz * 1_000_000}U")
             elf = work / "time.elf"
-            run("clang", *TARGET, "-nostdlib", "-fuse-ld=lld",
-                "-Wl,--gc-sections,-z,norelro,-e,probe_init,-u,SysTick_Handler",
-                *objects, probe, *libraries, "-o", elf)
+            link = ["clang", *TARGET, "-nostdlib", "-fuse-ld=lld",
+                    "-Wl,--gc-sections,-z,norelro,-e,probe_init,-u,SysTick_Handler",
+                    *objects, probe, *libraries, "-o", elf]
+            run(*link)
             print(f"{mhz} MHz, 1 kHz, expected LOAD={mhz * 1000 - 1} (bytes):",
                   totals(sections(elf)))
             time_paths(elf, roots)
+            # Keep the time-only size comparable by linking the scan separately.
+            run(*link, wait, "-Wl,-u,wait_scan")
+            print(f"with {WAIT_COUNT} timed waits (bytes):", totals(sections(elf)))
+            time_paths(elf, ["wait_step", "wait_scan",
+                             "get_system_ms" if old else "mtime_IsExpired"])
 
         layout = sections(probe)
         types = {"base": "modus_base_t", "config": "modus_base_cfg_t"}
