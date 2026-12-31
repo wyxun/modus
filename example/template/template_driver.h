@@ -25,7 +25,8 @@ typedef struct {
 
 typedef struct {
     mpt_t tRunPt;
-    template_driver_cfg_t tCfg;
+    template_port_t *ptPort;
+    mtime_tick_t wPeriodUs;
     uint16_t hwSample;
     uint8_t chGain;
 } template_driver_t;

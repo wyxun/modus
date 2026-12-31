@@ -1,82 +1,79 @@
-# MODUS 对象、事件与消息
+# V0.7 对象注册、事件与 Ring
 
-事件表示“有事待处理”，同一位可以合并。需要保留每次投递的数据和先后顺序时，使用 Ring 消息。两种消息队列都只能在同一个串行前台上下文中操作，禁止从 ISR、重入回调或并发任务收发消息。
+只需通知对象检查某个条件时，调用 `mbase_EventPost`。同一位在读取前可以合并。需要保留每次发送的数据和顺序时，用 Ring 复制完整消息。**中断可以投递事件，Ring 收发只允许在同一串行前台进行。**
 
-## 注册与调度
+## 启动和调度
 
-[`MODUS_DECLARE_OBJECT`](../src/modus.h) 将对象、配置和初始化回调写入注册记录。[`modus_Init`](../src/modus.c) 在 `mdi_Init` 后遍历这些记录。对象准备好自己的依赖后，设置 `wParent` 并调用 [`mbase_Init`](../src/mbase.c)。初始化期间的 `modus_Clock` 不调度对象，前台从 `modus_Init` 返回后再调用 `modus_Run`。
+[`MODUS_DECLARE_OBJECT(type, Name, ...)`](../src/modus.h) 在一个 C 文件的文件作用域定义实例 `tName`、只读配置 `tNameCfg` 和一条 `init_infos` 记录。[`modus_Init`](../src/modus.c) 先调用 `mdi_Init`，绑定可选默认 Flash，再逐条调用 `type_Init`。链接顺序影响发现顺序。跨对象依赖应在启动前准备好，通过配置传入有明确类型和生命周期的指针。
 
-- `mbase_Init` 要求基对象、配置、`Run` 和 `Clock` 均有效。空指针、缺回调或无效的共享区返回 `MODUS_EINVAL`，`wParent == 0` 返回 `MODUS_EAGAIN`。注册失败不会插入新节点。初始化回调返回错误时，框架在启用相应日志时记录错误并继续初始化后续对象。
-- 注册成功时清空事件位、初始化消息链表、绑定 Ring 并把两个游标设为 0。Ring 存储中的旧字节可以保留，绑定的共享区内容会清零。基对象、父对象、配置中的回调表、共享区和 Ring 存储都要在使用期间保持有效。
-- **同一基对象**用有效配置再次注册返回 `MODUS_EBUSY`。已注册对象的事件、队列和共享区保留。
-- **不同基对象使用相同 ID** 时均可注册。启动时 `mbase_DebugListBase` 在警告日志可见时报告重复 ID。`mbase_EventPost`、两种消息发送和旧接口 `mbase_ShareMemRead` 都只寻址最后成功注册的匹配对象。两者仍各自参加 `Run` 和 `Clock` 调度。
+1. 在实例内按值嵌入 `modus_base_t tBase`。检查对象与配置指针后，先调用 `mbase_CanRegister(&self->tBase, cfg->wId)`。通过后才可清理当前实例的私有状态或初始化硬件。检查本身不预留 ID。
+2. 准备好 Driver 和接收区，再构造 `modus_base_cfg_t`。`wParent` 指向父对象，`ptInterface` 指向长期有效的 `static const modus_interface_t`。同类实例可共用接口表。`Run` 必填，`Clock` 可为 `NULL`。
+3. 最后调用 `mbase_Init(&self->tBase, &base)`。成功时事件和 Ring 游标清零，接收区原有字节无需清空。`base` 可以是局部变量，父对象、Base、接口表和接收区必须在整个运行期有效。失败时只回收本实例已取得的资源。
 
-[`mlist_Insert`](../src/utilities/mlist.c) 把同键新节点插在已有同键节点之后。调度和 ID 查找都从链表尾部向前遍历，因此调度按 ID 从大到小，同 ID 按实际注册顺序的逆序执行。链接顺序可能与源码声明顺序不同。为需要独立寻址的对象分配唯一非零 ID，注册完成后再允许并发投递，并保持注册表不变。
+| 注册条件 | 返回值 |
+| --- | --- |
+| 32 位 ID 非零且全局唯一，配置有效，注册表开放 | `MODUS_SUCCESS` |
+| 空 Base、空配置、零 ID、缺少接口表或 Run、Ring 配置不匹配 | `MODUS_EINVAL` |
+| 同一 Base 再次注册，或注册表已封闭 | `MODUS_EBUSY` |
+| 不同 Base 使用已占用的 ID | `MODUS_EEXIST` |
+| `wParent` 为 0 | `MODUS_EAGAIN` |
+
+`mbase_Init` 失败时保留原对象和注册表。若某个 Init 先发布对象再返回错误，框架会撤销该父对象的注册，硬件清理由 Class 负责。启动继续处理其余记录，封闭注册表后返回首个错误。成功注册的实例仍可工作，应用决定是否继续。再次调用 `modus_Init` 会返回 `MODUS_EBUSY`。
+
+启动期间 `modus_Run` 和 `modus_Clock` 都不分发回调。启动结束后，两者均按 **ID 从大到小** 遍历对象，`modus_Clock` 跳过没有 Clock 的实例。高 ID 对象向低 ID 对象发消息时，后者有机会在同一轮读到。反向发送要等下一轮。`Run` 和 `Clock` 的返回值由调度器忽略，Class 自己保存故障并处理恢复。
+
+只读诊断可以从 `mbase_First()` 沿 `ptNext` 遍历。运行期没有增删对象的接口，停止或复位时须保留 Base。编译时用 `MODUS_CLASS_CLOCK_ENABLE=0` 可裁剪整个对象 Clock 遍历，`mdi_Clock` 与已启用的波形钩子仍然执行。
 
 ## 事件
 
-[`mbase_EventPost(wId, wEvent)`](../src/mbase.h) 可从前台或 ISR 调用。成功时将 32 位掩码按位或入目标对象，返回 `MODUS_SUCCESS`。零 ID 或零掩码返回 `MODUS_EINVAL`，找不到目标返回 `MODUS_ENODEV`，命中的节点缺少所属对象返回 `MODUS_EIO`。失败保留已有事件。
+- 注册完成后，前台或 ISR 可调用 [`mbase_EventPost(id, mask)`](../src/mbase.h)。成功返回 `MODUS_SUCCESS`，把 `mask` 按位或入目标。零 ID 或零掩码返回 `MODUS_EINVAL`，找不到目标返回 `MODUS_ENODEV`。
+- 前台调用 `mbase_EventPend(&self->tBase)` 一次取走并清除全部事件位。无事件或传入空指针返回 0。用 `uint32_t` 保存结果，位 31 也有效。逐位检查业务关心的条件，互斥的启停请求要定义处理优先级。
+- 投递和取走使用释放与获取语义。支持无锁 32 位原子操作时，投递执行原子按位或，取走执行原子交换。单核目标的备用路径通过 [arch/interrupt.h](../src/arch/interrupt.h) 保存并恢复中断状态，只覆盖可屏蔽的中断。并发投递的位由本次或后续读取取得。不要直接改写 `wEvent`，事件操作也不保护消息游标与业务数据。
 
-`mbase_EventPend(ptBase)` 一次取走并清除全部事件位。无待处理位或指针为空时返回 0。分别检查返回掩码中的每个关注位，避免只处理其中一个。重复投递同一位只保留一次，取走之后再次投递可再次读到。并发投递的位由本次或后续读取取得。不要直接修改 `wEvent`。Shell 的 [`list`](../src/mdebug/mshell.c) 仅读取快照。
+已知实例的前台调用者可以直接使用 [模板控制函数](template.md#在前台控制已知实例)，例如 `template_class_Stop(&tSensorA)` 返回时这个模拟端口已停机。投递 `TEMPLATE_STOP` 则由下一轮 `Run` 调用同一函数。事件发送成功只说明已投递。中断里只投递事件，不直接调用前台控制函数。
 
-编译器支持无锁 32 位操作时，投递用原子按位或，取走用原子交换。否则单核目标通过 perfc 端口保存、屏蔽并恢复中断，保护范围仅限端口能屏蔽的中断。事件操作不保护消息数据或游标。
+## 一次通知可能对应多条消息
 
-### 通知与出队相互独立
+入队成功后，框架置位 `Modus_Event_Transition`（位 31）。取事件不出队，出队也不会重置通知。每轮 `Run` 都要按预算检查 Ring，即使该轮没有收到新通知。
 
-两种队列都在成功入队后置 `Modus_Event_Transition`（位 31）。取事件不会出队，出队也不会清除或重置通知位。手动投递该位同样不会生成消息。每轮 `Run` 都应检查所用队列，即使本轮没有事件。可以像 [`example_Run`](../example/template/example.c) 一样，每轮最多读取一条，给其他对象留出执行时间。
+[双实例示例](../example/template/main.c) 向 A 连发两个单字节增益，再投递一次 `TEMPLATE_START`。在 [Class](../example/template/template_class.c) 每轮最多接收一条的条件下，A 的处理顺序如下。
 
-| 操作 | 本次结果 | Ring 中剩余的消息 |
+| 时刻 | `mbase_EventPend` 返回 | 读到的增益 | 队列中剩余 |
+| --- | --- | --- | --- |
+| 第 0 µs | `0x80000001`，含启动和消息通知 | 2 | 3 |
+| 第 1 µs | 0 | 3 | 空 |
+
+如果只在通知位为 1 时读取，第二个增益就会滞留。手动投递通知位也不会产生消息。
+
+## Ring 容量和失败处理
+
+在 [Base 配置](../src/mbase.h) 中同时省略 `pchRingBuffer` 和 `hwRingSize` 即关闭消息。开启时给接收实例一段独占的存储，容量用 `uint16_t` 表示，范围为 4 到 65535 B。两端的缓冲区都不能与 Ring 存储重叠。禁止在 ISR、重入回调或并发任务中收发。
+
+每条记录包含两字节小端长度和非空载荷，二者都允许跨越数组末尾。整个 Ring 留 1 B 区分空满。要容纳 K 条载荷长度为 L 的消息，至少分配 `K × (L + 2) + 1` 字节。模板给 A 和 B 各传入一块独立的 8 B 数组，每块可排队两条单字节消息。[POSIX UART](../example/posix_uart/main.c) 用 131 B 容纳一条最长 128 B 的消息。
+
+| 结果 | `mbase_MessagePostToRing(id, src, len)` | `mbase_MessagePendFromRing(&self->tBase, dst, capacity)` |
 | --- | --- | --- |
-| 连续投递两次 `Modus_Event01`，再依次发送 A 和 B | 各次投递成功 | A、B |
-| 取事件 | `Modus_Event01 \| Modus_Event_Transition`，即 `0x80000002` | A、B |
-| 读取一条 | A 的载荷字节数 | B |
-| 下轮再次取事件，期间没有新投递 | 0 | B |
-| 再读取一条 | B 的载荷字节数 | 空 |
+| 成功 | `MODUS_SUCCESS`，载荷已复制，可复用源缓冲区 | 返回最早一条的载荷字节数，空队列返回 0 |
+| `MODUS_EINVAL` | 空指针、零 ID 或零长度 | 空指针或零容量 |
+| `MODUS_ENODEV` | 找不到目标 | 按 Base 指针接收 |
+| `MODUS_ENXIO` | 未绑定存储或容量不足 4 B | 同左 |
+| `MODUS_EAGAIN` | 空间暂时不足，可稍后重试 | 不适用 |
+| `MODUS_EMAX` | 单条载荷超过 Ring 容量减 3 | 目标区太小，换大缓冲区重试 |
+| `MODUS_EIO` | 游标越界 | 游标越界、队首长度头不全、长度为零或载荷不全 |
 
-## RingBuffer 消息
+[实现](../src/mbase.c) 在失败时保留队列、游标、接收目标区和已有事件。损坏的队首会阻塞后续消息，调用方须处理恢复。**只有返回正数时才能读取对应长度内的字节**，目标区其余部分可能保留旧内容。普通字节流可使用独立的 [mringbuf](../src/utilities/mringbuf.h)。
 
-发送方 [`template_Run`](../example/template/template.c) 用 `mbase_MessagePostToRing` 投递，接收方用 `mbase_MessagePendFromRing` 按先进先出顺序一次取一条完整消息。发送函数返回成功前已复制载荷，调用方可以复用源缓冲区。收发缓冲区均不得与 Ring 存储重叠。
+模板中 `TEMPLATE_RING_BYTES` 是应用选择的容量预算。模板接受 4 B 到该预算的 Ring，也允许同时省略指针和容量，此时跳过接收。[模板接收代码](../example/template/template_class.c) 为单次载荷预留 `TEMPLATE_RING_BYTES - 3U` 字节。这样即使发送了多字节增益，也能先完整出队，再按业务规则拒绝。此时队首记录本身是完整的。长度头损坏等底层错误仍需单独处理，复位业务状态无法修复队列。
 
-每条记录由两字节小端载荷长度和非空载荷组成，长度头与载荷都可能跨越缓冲区末尾。容量为 N 字节的 Ring 保留一个空槽，最小容量为 4，单条载荷上限为 N−3。多条消息共用一个保留槽，每条各占用载荷长度加 2 字节。
+## 主机回归
 
-| 情况 | 发送 | 接收 |
-| --- | --- | --- |
-| 成功 | `MODUS_SUCCESS` | 返回载荷字节数，空队列返回 0 |
-| 空指针、零长度或零容量 | `MODUS_EINVAL` | `MODUS_EINVAL` |
-| 目标 ID 无效 | 0 返回 `MODUS_EINVAL`，找不到对象返回 `MODUS_ENODEV` | 按基对象指针接收 |
-| 未绑定存储或存储容量小于 4 | `MODUS_ENXIO` | `MODUS_ENXIO` |
-| 读写索引越界 | `MODUS_EIO` | `MODUS_EIO` |
-| 数据异常 | 节点无所属对象返回 `MODUS_EIO`，不扫描已有消息 | 队首长度头不完整、声明长度为 0 或载荷不足返回 `MODUS_EIO` |
-| 超过容量 | 单条载荷超过 N−3 返回 `MODUS_EMAX` | 目标太小返回 `MODUS_EMAX`，可换大缓冲区重试 |
-| 剩余空间不足 | `MODUS_EAGAIN`，可在接收方腾出空间后重试 | 不适用 |
-
-失败时保留队列、游标、目标区和已有事件。损坏的队首不会自动跳过，调用方需要处理恢复。接收返回正值时，**只有返回长度内的字节有效**。较短的消息会留下上次接收的尾部字节，返回 0 或负值时整个目标区都可能仍是旧内容。普通字节流使用独立的 [`mringbuf`](../src/utilities/mringbuf.h)。
-
-## 旧链表消息
-
-[`mbase_MessagePost` 和 `mbase_MessagePend`](../src/mbase.h) 已标记为弃用。维护旧代码时注意以下区别。
-
-- 发送端依次使用 `MODUS_MSG_ITEM_DECLARE`、`MODUS_MSG_ITEM_INITIALISE_LIST` 和 `MODUS_MSG_ITEM_UPDATE` 准备节点。投递只挂接发送方的节点，成功出队前必须保持节点、长度和载荷有效且不变。同一有效节点重复投递返回 `MODUS_EBUSY`，即使目标 ID 不同。
-- 接收端使用 `MODUS_MSG_DECLARE` 和 `MODUS_MSG_GET_HANDLE`。队列按 `tListItem.wItemValue` 从大到小取，**同键后发先取**。按上述顺序初始化的新节点通常同为键 0。链表与 Ring 各自排队，两者之间没有统一的出队顺序。
-- 两端均需设置 `hwMaxSize`。发送载荷为空、长度为 0 或超出发送容量返回 `MODUS_EINVAL`。接收目标太小返回 `MODUS_E2BIG` 并保留节点，空队列返回 `MODUS_ENODEV`。失败保留目标原有的 `hwLength` 和数据，只有返回正值才读取这次的有效载荷。
-
-## 宿主回归
-
-在 MODUS 根目录用 GCC、GNU ld 和支持屏障的 pthread 运行以下命令。
+在 Linux 或 WSL 的仓库根目录运行，需要 Python 3、GCC、GNU ld 和支持屏障的 pthread。
 
 ```sh
-python tests/test_message_ring.py
-python src/tests/run_mbase_events.py
+python3 tests/test_message_ring.py
+python3 src/tests/run_mbase_events.py
 ```
 
-[消息测试](../src/tests/test_mbase.c) 以真实投递生成跨界记录，覆盖满队、截断、重试、残留和两种队列的顺序。[事件测试](../src/tests/test_mbase_events.c) 从空注册表启动实际调度器，验证同 ID 寻址、两路调度、跨轮取消息和线程交错。宿主线程测试只覆盖事件位竞争，不能验证目标板中断屏蔽路径或 ISR 时序。
+[注册与消息测试](../src/tests/test_mbase.c)覆盖容量边界、跨圈整包和失败重试。[调度与事件测试](../src/tests/test_mbase_events.c)覆盖初始化失败撤销、重复 ID、分发顺序、Clock 开关和事件竞争。线程回归只检查事件位，板级中断屏蔽与时序仍需实测。
 
-## 协程默认行为
-
-[`mcoroutine.c`](../src/mcoroutine.c) 中的弱实现使 `mcoroutine_Init`、`mcoroutine_Run` 和 `mcoroutine_Insert` 都返回 0。默认实现不挂接节点，也不执行协程回调。依赖协程的工程应核对实际链接的实现。
-
-## 结构示意
-
-以下图示保留原版设计背景。消息边界、事件取走顺序与协程的默认实现以本文契约和当前源码为准。
-
-[对象布局](mbase.assets/base_t.png) · [消息队列](mbase.assets/message.png) · [事件](mbase.assets/event-17200177187851.png) · [协程](mbase.assets/coroutine.png)
+[返回首页](../readme.md) · [编写 Class 和 Driver](template.md) · [迁移旧工程](v0.7/migration.md)

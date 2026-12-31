@@ -17,7 +17,11 @@ int32_t template_driver_Init(template_driver_t *ptThis,
         ptCfg->wPeriodUs == 0U) {
         return MODUS_EINVAL;
     }
-    *ptThis = (template_driver_t){.tCfg = *ptCfg, .chGain = 1U};
+    *ptThis = (template_driver_t){
+        .ptPort = ptCfg->ptPort,
+        .wPeriodUs = ptCfg->wPeriodUs,
+        .chGain = 1U,
+    };
     return MODUS_SUCCESS;
 }
 
@@ -34,7 +38,7 @@ void template_driver_SetGain(template_driver_t *ptThis, uint8_t chGain)
  *  @return MODUS_EIO if the sensor has failed, otherwise MODUS_SUCCESS. */
 static int32_t template_driver_Sample(template_driver_t *ptThis)
 {
-    const template_port_t *ptPort = ptThis->tCfg.ptPort;
+    const template_port_t *ptPort = ptThis->ptPort;
     if (ptPort->bFault) {
         return MODUS_EIO;
     }
@@ -46,7 +50,7 @@ static int32_t template_driver_Sample(template_driver_t *ptThis)
  *  @param ptThis Driver with a valid sample. */
 static void template_driver_Apply(const template_driver_t *ptThis)
 {
-    template_port_t *ptPort = ptThis->tCfg.ptPort;
+    template_port_t *ptPort = ptThis->ptPort;
     ptPort->wOutput = (uint32_t)ptThis->hwSample * ptThis->chGain;
     ++ptPort->wSamples;
 }
@@ -55,7 +59,7 @@ static void template_driver_Apply(const template_driver_t *ptThis)
  *  @param ptThis Driver being stopped. */
 static void template_driver_Stop(const template_driver_t *ptThis)
 {
-    template_port_t *ptPort = ptThis->tCfg.ptPort;
+    template_port_t *ptPort = ptThis->ptPort;
     ptPort->wOutput = 0U;
     ++ptPort->wStops;
 }
@@ -65,7 +69,7 @@ static void template_driver_Stop(const template_driver_t *ptThis)
  *  @return True if the class may clear its fault. */
 bool template_driver_CanReset(const template_driver_t *ptThis)
 {
-    const template_port_t *ptPort = ptThis->tCfg.ptPort;
+    const template_port_t *ptPort = ptThis->ptPort;
     return !ptPort->bFault && ptPort->wOutput == 0U;
 }
 
@@ -79,7 +83,7 @@ MPT_TASK mpt_result_t template_driver_Run(template_driver_t *ptThis,
     MPT(&ptThis->tRunPt, tAction) {
         MPT_DEFER(template_driver_Stop(ptThis));
         for (;;) {
-            MPT_DELAY(ptThis->tCfg.wPeriodUs);
+            MPT_DELAY(ptThis->wPeriodUs);
             MPT_TRY(template_driver_Sample(ptThis));
             template_driver_Apply(ptThis);
         }

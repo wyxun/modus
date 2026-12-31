@@ -13,16 +13,22 @@
 
 static template_port_t s_tPortA = {.hwInput = 7U};
 static template_port_t s_tPortB = {.hwInput = 5U};
+static uint8_t s_chRingA[TEMPLATE_RING_BYTES];
+static uint8_t s_chRingB[TEMPLATE_RING_BYTES];
 static mtime_raw_t s_lNowUs;
 
 mtime_raw_t template_ClockRaw(void);
 
 MODUS_DECLARE_OBJECT(template_class, SensorA,
     .wId = SENSOR_A_ID,
+    .pchRingBuffer = s_chRingA,
+    .hwRingSize = sizeof(s_chRingA),
     .tDriverCfg = {.ptPort = &s_tPortA, .wPeriodUs = MTIME_US(10U)},
 )
 MODUS_DECLARE_OBJECT(template_class, SensorB,
     .wId = SENSOR_B_ID,
+    .pchRingBuffer = s_chRingB,
+    .hwRingSize = sizeof(s_chRingB),
     .tDriverCfg = {.ptPort = &s_tPortB, .wPeriodUs = MTIME_US(6U)},
 )
 
@@ -53,6 +59,7 @@ static void template_PollAt(mtime_raw_t lNowUs)
 int main(void)
 {
     modus_t tModus = {0};
+    template_class_status_t tStatus = {0};
     uint8_t chGain = 2U;
     CHECK(mtime_Init(1000000U));
     CHECK(modus_Init(&tModus) == MODUS_SUCCESS);
@@ -65,22 +72,26 @@ int main(void)
     CHECK(mbase_MessagePostToRing(SENSOR_B_ID, &chGain, 1U) == 0);
     CHECK(mbase_EventPost(SENSOR_A_ID, TEMPLATE_START) == 0);
     template_PollAt(0U);
-    CHECK(tSensorA.tDriver.chGain == 2U && tSensorB.tDriver.chGain == 4U);
-    CHECK(tSensorB.tState == TEMPLATE_IDLE);
+    CHECK(template_class_GetStatus(&tSensorA, &tStatus) == 0);
+    CHECK(tStatus.chGain == 2U && tStatus.tState == TEMPLATE_RUNNING);
+    CHECK(template_class_GetStatus(&tSensorB, &tStatus) == 0);
+    CHECK(tStatus.chGain == 4U && tStatus.tState == TEMPLATE_IDLE);
     CHECK(mbase_EventPost(SENSOR_B_ID, TEMPLATE_START) == 0);
     template_PollAt(1U);
-    CHECK(tSensorA.tDriver.chGain == 3U);
+    CHECK(template_class_GetStatus(&tSensorA, &tStatus) == 0);
+    CHECK(tStatus.chGain == 3U);
     template_PollAt(7U);
     CHECK(s_tPortA.wSamples == 0U && s_tPortB.wOutput == 20U);
 
     /* Cancel A's wait before 10 us. Restart at 11 us, due at 21 us. */
     CHECK(mbase_EventPost(SENSOR_A_ID, TEMPLATE_STOP) == 0);
     template_PollAt(8U);
-    CHECK(mbase_EventPost(SENSOR_A_ID, TEMPLATE_STOP) == 0);
+    CHECK(template_class_Stop(&tSensorA) == 0);
     template_PollAt(10U);
     CHECK(s_tPortA.wSamples == 0U && s_tPortA.wStops == 1U);
-    CHECK(mbase_EventPost(SENSOR_A_ID, TEMPLATE_START) == 0);
     template_PollAt(11U);
+    CHECK(template_class_Start(&tSensorA) == 0);
+    CHECK(template_class_Reset(&tSensorA) == MODUS_EBUSY);
     template_PollAt(13U);
     CHECK(mbase_EventPost(SENSOR_A_ID, TEMPLATE_START) == 0);
     template_PollAt(19U);
@@ -98,17 +109,19 @@ int main(void)
     /* A fault stops the output and requires an explicit reset. */
     s_tPortB.bFault = true;
     template_PollAt(37U);
-    CHECK(tSensorB.nFault == MODUS_EIO && s_tPortB.wOutput == 0U);
-    CHECK(mbase_EventPost(SENSOR_B_ID, TEMPLATE_RESET) == 0);
-    template_PollAt(37U);
-    CHECK(tSensorB.tState == TEMPLATE_ERROR);
+    CHECK(template_class_GetStatus(&tSensorB, &tStatus) == 0);
+    CHECK(tStatus.nFault == MODUS_EIO && s_tPortB.wOutput == 0U);
+    CHECK(template_class_Reset(&tSensorB) == MODUS_EBUSY);
+    CHECK(template_class_Start(&tSensorB) == MODUS_EIO);
     s_tPortB.bFault = false;
     CHECK(mbase_EventPost(SENSOR_B_ID, TEMPLATE_START) == 0);
     template_PollAt(38U);
-    CHECK(tSensorB.tState == TEMPLATE_ERROR && s_tPortB.wStops == 1U);
+    CHECK(template_class_GetStatus(&tSensorB, &tStatus) == 0);
+    CHECK(tStatus.tState == TEMPLATE_ERROR && s_tPortB.wStops == 1U);
     CHECK(mbase_EventPost(SENSOR_B_ID, TEMPLATE_RESET) == 0);
     template_PollAt(39U);
-    CHECK(tSensorB.tState == TEMPLATE_IDLE && tSensorB.nFault == 0);
+    CHECK(template_class_GetStatus(&tSensorB, &tStatus) == 0);
+    CHECK(tStatus.tState == TEMPLATE_IDLE && tStatus.nFault == 0);
     CHECK(mbase_EventPost(SENSOR_B_ID, TEMPLATE_START) == 0);
     template_PollAt(40U);
     CHECK(mbase_EventPost(SENSOR_A_ID, TEMPLATE_START | TEMPLATE_STOP) == 0);
@@ -116,9 +129,24 @@ int main(void)
     CHECK(s_tPortA.wSamples == 2U && s_tPortA.wOutput == 0U);
     template_PollAt(46U);
     CHECK(s_tPortB.wSamples == 6U && s_tPortB.wOutput == 20U);
-    CHECK(mbase_EventPost(SENSOR_B_ID, TEMPLATE_STOP) == 0);
     template_PollAt(47U);
-    CHECK(s_tPortA.wStops == 2U && s_tPortB.wStops == 2U);
+    CHECK(template_class_Stop(&tSensorB) == 0);
+    CHECK(s_tPortB.wOutput == 0U && s_tPortB.wStops == 2U);
+    CHECK(s_tPortA.wStops == 2U);
+
+    /* Reject a two-byte gain once. Keep the next message across reset. */
+    const uint8_t chBadGain[] = {8U, 9U};
+    chGain = 5U;
+    CHECK(template_class_Start(&tSensorA) == 0);
+    CHECK(mbase_MessagePostToRing(SENSOR_A_ID, chBadGain, 2U) == 0);
+    CHECK(mbase_MessagePostToRing(SENSOR_A_ID, &chGain, 1U) == 0);
+    template_PollAt(48U);
+    CHECK(template_class_GetStatus(&tSensorA, &tStatus) == 0);
+    CHECK(tStatus.nFault == MODUS_EINVAL && tStatus.chGain == 3U);
+    CHECK(template_class_Reset(&tSensorA) == 0);
+    template_PollAt(49U);
+    CHECK(template_class_GetStatus(&tSensorA, &tStatus) == 0);
+    CHECK(tStatus.tState == TEMPLATE_IDLE && tStatus.chGain == 5U);
     (void)puts("PASS SensorA + SensorB: ring, sampling, restart, reset");
     return EXIT_SUCCESS;
 }

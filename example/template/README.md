@@ -32,14 +32,31 @@ Windows 下文件名带 `.exe` 后缀。用 `make -C example/template clean`
 ## 双实例示例
 
 1. [main.c](main.c) 用 `MODUS_DECLARE_OBJECT` 分配两个实例。每个实例
-   有唯一 ID、独占模拟端口和采样周期。先检查 `mtime_Init` 与
+   有唯一 ID、独占模拟端口和独立的静态消息环。先检查 `mtime_Init` 与
    `modus_Init` 的结果，再投递事件和消息，调用 `modus_Run`。
 2. [template_class.c](template_class.c) 先检查 ID 和对象地址，再初始化
-   Driver，最后注册。只读接口表可共享。每个实例独占 Base、消息环和
-   Driver。没有中断业务，`Clock` 留空。
+   Driver，最后注册。只读接口表可共享。每个实例独占 Base 和 Driver。
+   没有中断业务，`Clock` 留空。
 3. [template_driver.c](template_driver.c) 在唯一的 MPT 中等待、采样、
-   输出“输入值 × 增益”。非零周期保证每轮都会让出执行权。
+   输出“输入值 × 增益”。驱动从配置中取出 `ptPort` 和 `wPeriodUs`。
+   非零周期保证每轮都会让出执行权。
    每次采样后从本轮时间开始下一次等待，前台迟到时不会连续补采。
+
+### 直接控制和异步事件
+
+前台持有实例时可调用 `template_class_Start`、`template_class_Stop`、
+`template_class_Reset`。用 `template_class_GetStatus(&tSensorA, &tStatus)`
+读取 `template_class_status_t` 快照，其中包含状态、故障码和增益。
+所有调用都应检查返回值。直接启动立即开始计时，直接停止同步取消等待。
+
+中断里可按 ID 调用 `mbase_EventPost`。下一轮 `Run` 使用同一套控制函数，
+投递成功表示请求已送达。直接控制不会清掉尚未处理的事件。
+
+增益通过可选消息环接收。应用常量 `TEMPLATE_RING_BYTES` 同时决定 A、B
+的静态数组大小和单次读取预算。默认 8 B 的环可装下最大 5 B 的载荷。
+无需增益消息时，同时省略 `pchRingBuffer` 和 `hwRingSize`，Class 会
+跳过接收。可按[第三实例示例](../../docs/template.md#给现有模板增加一个实例)
+验证该用法。
 
 ### 可复现的检查
 
@@ -48,10 +65,12 @@ Windows 下文件名带 `.exe` 后缀。用 `make -C example/template clean`
   消息只在同一个前台上下文收发。
 - A 在第 8 µs 等待期间收到 `TEMPLATE_STOP`。Driver 收到
   `MPT_ACTION_CANCEL`，通过 `MPT_DEFER` 将输出归零。A 在第 11 µs
-  重启，第 21 µs 才首次采样。第 19 µs 的重复启动不会改变期限。
+  由前台直接重启，第 21 µs 才首次采样。第 19 µs 的重复启动不会改变期限。
   B 在第 7、13、19 µs 照常采样。同轮启停时停止优先。
 - B 采样失败后锁存错误。只有端口恢复且输出为零，`TEMPLATE_RESET`
   才能清除故障。随后需要单独启动。复位保留注册信息和消息环。
+- A 收到一条两字节增益和一条合法增益。前者在第 48 µs 完整出队，
+  长度校验失败后触发停机。直接复位后，第 49 µs 仍能读到后者。
 
 ## 进阶示例 · 异步校准后启动
 
