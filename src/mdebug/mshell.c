@@ -2,6 +2,7 @@
 #include <stdbool.h>
 #include <string.h>
 #include "mshell.h"
+#include "trace_fmt.h"
 #include "mbase.h"
 #include "arch/interrupt.h"
 #include "global_define.h"
@@ -74,23 +75,18 @@ static void cmd_help(const char *args)
 
 /*============================ BUILTIN: ver ==================================*/
 
+/* Replies belong to the active console even when Trace is disabled or
+ * routed to a different port. Expand the library version at compile time. */
+#define MSHELL_STRING_(x) #x
+#define MSHELL_STRING(x) MSHELL_STRING_(x)
+
 static void cmd_ver(const char *args)
 {
     (void)args;
-#ifndef __NO_USE_LOG__
-    extern const struct {
-        uint8_t chPurpose;
-        uint8_t chInterface;
-        uint8_t chMajor;
-        uint8_t chMinor;
-    } MODUSVersion;
-
-    MLOGF(I, "MODUS v%d.%d.%d.%d\r\n",
-                MODUSVersion.chPurpose,
-                MODUSVersion.chInterface,
-                MODUSVersion.chMajor,
-                MODUSVersion.chMinor);
-#endif
+    mshell_Write("MODUS v" MSHELL_STRING(MODUS_PURPOSE) "."
+                 MSHELL_STRING(MODUS_INTERFACE_VERSION) "."
+                 MSHELL_STRING(MODUS_MAJOR_VERSION) "."
+                 MSHELL_STRING(MODUS_MINOR_VERSION) "\r\n");
 }
 
 /*============================ BUILTIN: list =================================*/
@@ -126,8 +122,12 @@ static void cmd_list(const char *args)
     mshell_Write("MODUS objects:\r\n");
     for (; ptBase != NULL; ptBase = ptBase->ptNext) {
         const uint32_t wEvent = mshell_PeekEvents(ptBase);
-        util_debug_Printf("  id=0x%x  event=0x%x\r\n",
-                          (unsigned)ptBase->wId, (unsigned)wEvent);
+        char value[11];
+        mshell_Write("  id=0x");
+        mshell_Write(trace_fmt_hex32(ptBase->wId, value));
+        mshell_Write("  event=0x");
+        mshell_Write(trace_fmt_hex32(wEvent, value));
+        mshell_Write("\r\n");
     }
 }
 
@@ -145,15 +145,18 @@ static void cmd_post(const char *args)
         mshell_Write("Usage: post <id_hex> <event_hex>\r\n");
         return;
     }
-    int wRet = mbase_EventPost((uint32_t)wId, (uint32_t)wEvent);
+    char value[12];
+    const int wRet = mbase_EventPost(wId, wEvent);
     if (wRet == MODUS_SUCCESS) {
-        util_debug_Printf(
-            "Event 0x%x posted to id=0x%x\r\n",
-            (unsigned)wEvent, (unsigned)wId
-        );
+        mshell_Write("Event 0x");
+        mshell_Write(trace_fmt_hex32(wEvent, value));
+        mshell_Write(" posted to id=0x");
+        mshell_Write(trace_fmt_hex32(wId, value));
     } else {
-        util_debug_Printf("post failed: err=%d\r\n", wRet);
+        mshell_Write("post failed: err=");
+        mshell_Write(trace_fmt_int32(wRet, value));
     }
+    mshell_Write("\r\n");
 }
 
 /*============================ BUILTIN: log ==================================*/
@@ -277,7 +280,10 @@ int mshell_RegisterCmd(uintptr_t wAddr, uintptr_t wUnused)
 {
     (void)wUnused;
     const mshell_cmd_t *ptCmd = (const mshell_cmd_t *)wAddr;
-    if (NULL == ptCmd)                   return MODUS_EINVAL;
+    if (ptCmd == NULL || ptCmd->pchName == NULL ||
+        ptCmd->pchName[0] == '\0' || ptCmd->pfcnHandle == NULL) {
+        return MODUS_EINVAL;
+    }
     if (s_chCmdCount >= MSHELL_MAX_CMDS) return MODUS_ENOMEM;
     s_aptCmds[s_chCmdCount++] = ptCmd;
     return MODUS_SUCCESS;

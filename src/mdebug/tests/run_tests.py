@@ -123,7 +123,7 @@ def main():
          str(Path(cxx).resolve().parent), RUN_ENV.get("PATH", "")])
 
     flags = ["-std=c11", "-Wall", "-Wextra", "-Werror",
-             f"-I{HERE / 'stubs'}", f"-I{ROOT / 'src'}",
+             f"-I{ROOT / 'src'}",
              f"-I{ROOT / 'src/mdebug'}"]
     with tempfile.TemporaryDirectory(prefix="mdebug_") as temp:
         work = Path(temp)
@@ -134,21 +134,15 @@ def main():
         print("PASS parser token, integer, float, bool, hex and generic API")
 
         io = work / "test_mshell_io.exe"
-        for extra in ([], ["-DMSHELL_LINE_SIZE=320", "-funsigned-char"]):
+        shell_sources = [HERE.parent / name for name in
+                         ("mshell.c", "mshell_parse.c", "trace_fmt.c",
+                          "trace.c", "util_debug.c")]
+        for extra in ([], ["-DMSHELL_LINE_SIZE=320", "-funsigned-char"],
+                      ["-D__NO_USE_LOG__"]):
             run([compiler, *flags, *extra, "-DMSHELL_USE_RTT_DEFAULT=0",
-                 HERE / "test_mshell_io.c",
-                 ROOT / "src/mdebug/mshell.c",
-                 ROOT / "src/mdebug/mshell_parse.c", "-o", io])
+                 HERE / "test_mshell_io.c", *shell_sources, "-o", io])
             run([io])
-        print("PASS list, editing, RX loss, transport changes and line limits")
-
-        # The IO fixture stubs logging. Compile the actual no-log macros too.
-        run([compiler, "-std=c11", "-Wall", "-Wextra", "-Werror",
-             "-D__NO_USE_LOG__", "-DMSHELL_USE_RTT_DEFAULT=0",
-             "-fsyntax-only",
-             f"-I{ROOT / 'src'}", f"-I{ROOT / 'src/mdebug'}",
-             ROOT / "src/mdebug/mshell.c"])
-        print("PASS MShell with logging disabled")
+        print("PASS console replies with and without logs, editing and RX loss")
 
         check_trace(compiler, cxx, work)
         wave = work / "waveform.exe"

@@ -1,201 +1,117 @@
-# MODUS 极简调试 Shell (mshell) 进阶指南
+# Modus V0.7 命令行（MShell）
 
-`mshell` 是 MODUS 提供的命令交互系统，其设计的核心目标是 **“零手动配置”** 与 **“低资源占用”**。
+在引入 [modus.mk](../../modus.mk) 前设置 `MSHELL_ENABLE := 1`，并包含 [mdebug/mshell.h](../../src/mdebug/mshell.h)。日志有独立的 `MODUS_USE_LOG` 开关。主机构建 `MODUS_HOST := 1` 关闭默认 RTT 输入，须提供控制台后端。只有同时启用 Shell 和日志的非主机构建才会加入架构专用调试命令和适用的异常处理文件。完整示例见 [POSIX UART](../../example/posix_uart/main.c)。
 
----
+## 注册与调度
 
-## 1. 自动初始化内核
+1. 在一个 C 源文件的文件作用域用 `MODUS_SHELL_CMD` 声明命令。宏生成只读命令描述和 `init_infos` 记录。链接时保留该段和对齐，见[启动约定](../v0.7/interfaces.md)。
+2. `modus_Init(&hw)` 扫描记录并调用 `mshell_RegisterCmd`。命令表满时返回 `MODUS_ENOMEM`。启动会继续处理其他记录并返回首个错误，应用应检查结果。
+3. 首次 `mshell_Poll()` 在已有命令后追加 `help`、`ver`、`list`、`post`、`log`。`MSHELL_MAX_CMDS` 默认 16，含架构命令和内置命令。没有空位的内置命令会跳过。重名时先注册的命令先匹配。
+4. 每轮 `modus_Run()` 先执行 `mdi_Service()` 和各 Class 的 Run，再调用 `mshell_Poll()`，最后轮询已启用的波形模块。命令回调在前台同步执行。长操作可投递事件交给所属 Class 推进，避免在回调中等待硬件。
 
-`mshell` 之所以能做到开箱即用，是因为它利用了链接器段（Linker Section）技术。
+## 选择控制台
 
-### 1.1 `init_infos` 自动发现
-通过 `MODUS_SHELL_CMD` 宏注册命令时，预处理器会生成一个静态结构体并将其强行放入名为 `init_infos` 的特殊段中。在 `modus_Init()` 执行期间，框架会遍历此段中的所有项，自动调用 `mshell_RegisterCmd` 完成注册。
+裸机默认启用 `MSHELL_USE_RTT_DEFAULT`。首次 Poll 时若尚未绑定后端，Shell 采用 SEGGER RTT 的 0 号通道。默认上行缓冲 `BUFFER_SIZE_UP` 为 1024 B，下行 `BUFFER_SIZE_DOWN` 为 64 B。两个缓冲区独立于 Shell 行缓冲。
 
-### 1.2 BSS 与延迟初始化
-- **物理内存**：`mshell` 的所有核心变量（命令表、行缓冲区）都位于 BSS 段，由 C 启动代码自动清零。
-- **逻辑激活**：在 `modus_Run()` 第一次触发 `mshell_Poll()` 时，系统会自动绑定 RTT IO 后端并加载 `help/ver/list` 等内置命令。
-
----
-
-## 2. 自定义 I/O 后端 (UART/USB/BT)
-
-`mshell` 的一大优势是它不硬绑定 RTT。通过使用 `mshell_SetIO()`，你可以将 Shell 迁移至 UART、USB-CDC 甚至蓝牙串口。
-
-### 2.1 实现 I/O 适配器
-
-`pfcnRead` 非阻塞地返回本次读取的字节数，取值为 0 至缓冲区容量。若后端检测到丢字节或传输错误，返回 `MSHELL_READ_LOST`。后端还须丢弃已排队且边界不可信的数据，避免把错误之前的换行误认作恢复点。不要在前台等待新字节。
-
-首次绑定和重复绑定同一个 I/O 对象不影响输入。运行期只在两次 `mshell_Poll()` 之间换源。换源或切回后，Shell 先丢弃到新绑定源的第一个可信 CR/LF，再接受命令。即使旧源已经换行，也不能据此判断另一个源的排队数据有完整的行首。后端必须先清理丢失前的队列快照。
-
-收到超出容量的返回值时，Shell 丢弃本批数据和已有行前缀。输入支持可打印 ASCII、Tab、退格、DEL、CR 和 LF。NUL、UTF-8 数学负号 `−` 等不受支持的字节会使整行失效。Shell 遇到后续可信的 CR 或 LF 时提示 `Input data lost.`，再解析下一行。输入负数用 ASCII `-`。旧的串口适配器如果把 `MDI_OVERRUN` 当成功，仍需同步修改。
-
-你需要定义一个 `mshell_io_t` 结构体，包含非阻塞读取函数和发送函数：
+自定义 UART、USB CDC 或主机控制台时，让板级提供下列两个回调。`mshell_SetIO` 借用接口表，表和底层资源须在使用期间有效。示例假设板级已配置时间源，并选择在初始化失败时返回错误。
 
 ```c
-/* 1. 实现底层回调 (以 UART 为例) */
-static unsigned my_uart_read(char *pchBuf, unsigned hwSize) {
-    // 关键：必须是非阻塞的，没有数据立即返回 0
-    return UART_Receive_NonBlock(pchBuf, hwSize);
-}
+#include "modus.h"
+#include "mdebug/mshell.h"
 
-static void my_uart_write(const char *pchBuf, unsigned hwSize) {
-    UART_Send_Block(pchBuf, hwSize);
-}
+#if MSHELL_ENABLE
+extern unsigned board_ReadConsole(char *dst, unsigned capacity);
+extern void board_WriteConsole(const char *data, unsigned size);
 
-/* 2. 定义 IO 对象 */
-static const mshell_io_t s_tMyUART_IO = {
-    .pfcnRead  = my_uart_read,
-    .pfcnWrite = my_uart_write,
+static const mshell_io_t s_tConsole = {
+    .pfcnRead = board_ReadConsole,
+    .pfcnWrite = board_WriteConsole,
 };
+#endif
 
-/* 3. 在 Poll 调用前注入 (如 main 初始化阶段) */
-int main(void) {
-    // init hardware
-    
-    mshell_SetIO(&s_tMyUART_IO); // 覆盖默认的 RTT 通道
-    modus_Init(&s_tModus);
-    
-    while(1) {
-        modus_Run();
+int app_Start(uint32_t timer_hz)
+{
+    modus_t hw = {0};
+    if (!mtime_Init(timer_hz)) {
+        return MODUS_EIO;
     }
+#if MSHELL_ENABLE
+    mshell_SetIO(&s_tConsole);
+#endif
+    return modus_Init(&hw);
 }
 ```
 
-### 2.2 注意事项
-- **非阻塞原则**：`pfcnRead` 绝对**不能等待**数据。如果它由于等待输入而阻塞，整个系统的滴答和任务都会停摆。
-- **静态生存期**：传递给 `SetIO` 的结构体指针必须指向一个全局或静态变量，因为 `mshell` 会在运行期持续引用它。
+启动成功后在主循环持续调用 `modus_Run()`。使用 SysTick 的板级端口还需在中断入口调用 `mtime_OnSysTick()`，见[时间端口迁移](../v0.7/migration.md)。
 
----
+- `pfcnRead` 非阻塞读取，返回 0 到容量之间的实际字节数，无数据立即返回 0。每次 Poll 当前最多读取 8 B，单条命令可跨多轮。
+- `pfcnWrite` 接收指定长度的字节，输入不保证以 NUL 结尾。写入也要控制耗时。若异步发送，返回前先拷贝需要保留的数据。
+- `mshell_Write` 接收 NUL 结尾的字符串，直接调用当前 Shell 后端。没有可用后端时忽略输出。`mshell_SetIO` 只切换 Shell，Trace 的输出位置由[日志配置](mlog.md)决定。
 
-## 3. 命令参数解析
+### 输入丢失与切换后端
 
-命令回调收到命令名后的只读参数字符串。MShell 提供游标解析 API，
-解析器只读输入，不分配内存。游标和 token 指向回调参数，不能在回调
-返回后保存。
+`MSHELL_LINE_SIZE` 默认 64 B，含结尾 NUL，最多接收 63 B。可打印 ASCII 和 Tab 可进入行缓冲，退格和 DEL 删除前一字符。CR、LF 或 CRLF 结束命令。负号用 ASCII `-`。
+
+| 情况 | 后端与 Shell 的处理 |
+| --- | --- |
+| 超长命令 | 丢弃整行，换行时报告 `Input line too long.`，不执行前缀 |
+| NUL、UTF-8 负号 `−` 等不支持的字节 | 整行失效，后续可信 CR 或 LF 到达时报告 `Input data lost.` |
+| 接收丢失或传输错误 | 后端先丢弃边界不可信的队列数据，再返回 `MSHELL_READ_LOST`。任何超出容量的返回值都会使本批数据与行前缀失效。Shell 在后续可信换行后恢复 |
+| 切换输入源或切回原源 | 在两次 Poll 之间调用 `mshell_SetIO`。旧行作废，丢弃新源首个可信 CR 或 LF 之前的输入。首次绑定和重复绑定同一对象不触发该处理 |
+
+使用 [MDI Stream](../../src/mdi/README.md) 的后端必须检查读取状态。`MDI_OVERRUN` 可以同时带有已读字节。此时按丢失处理，丢弃本批以及受影响的排队数据，防止遗漏符号、数字或换行后执行了另一条有效命令。
+
+## 编写命令
+
+回调参数是命令名之后的只读字符串，已跳过开头的空格与 Tab，无参数时为空字符串。先将所有参数读到局部变量，检查尾部、范围和设备状态，再更新业务数据。以下示例只在完整命令合法时修改前台持有的设定值。
 
 ```c
-static void cmd_level(const char *args)
+#include "mdebug/mshell.h"
+
+#if MSHELL_ENABLE
+static uint32_t s_wLevel;
+
+static void app_Level(const char *args)
 {
     const char *cursor = args;
     uint32_t level = 0U;
-    mshell_parse_result_t result = mshell_Parse(&cursor, &level);
-
-    if (result != MSHELL_PARSE_OK || !mshell_AtEnd(cursor)) {
-        mshell_Write("Usage: level <0..100>\r\n");
+    if (mshell_Parse(&cursor, &level) != MSHELL_PARSE_OK ||
+        !mshell_AtEnd(cursor) || level > 100U) {
+        mshell_Write("level <0..100>\r\n");
         return;
     }
-    if (level > 100U) {
-        mshell_Write("level must be 0..100\r\n");
-        return;
-    }
-    /* Apply the application-specific level here. */
+    s_wLevel = level;
+    mshell_Write("OK\r\n");
 }
 
-MODUS_SHELL_CMD(level, cmd_level, "Set level: level <0..100>");
+MODUS_SHELL_CMD(level, app_Level, "Set level <0..100>");
+#endif
 ```
 
-`mshell_Parse()` 根据目标指针类型选择有符号整数、无符号整数、float 或 bool
-解析函数。它是 C11 `_Generic` 便捷入口。明确类型的底层函数
-（如 `mshell_ParseUint32()`）可在 C99 或 C++ 调用处直接使用。
+[参数解析器](../../src/mdebug/mshell_parse.h) 只读输入，无需动态分配。分隔符为空格和 Tab。游标及 token 均借用回调参数，回调返回后不得继续使用。
 
-普通整数按十进制解析，前导零不表示八进制；无符号数不接受正负号。
-需要十六进制时显式使用 `mshell_ParseHex()`，接受裸十六进制或 `0x`
-前缀。`mshell_ParseBool()` 接受小写 `true/false`、`on/off` 和 `1/0`。
+| 接口 | 约定 |
+| --- | --- |
+| `mshell_ConsumeWord` | 完整、区分大小写地匹配一个子命令 |
+| `mshell_NextToken` | 返回含地址与长度的视图，不保证 token 以 NUL 结尾 |
+| `mshell_AtEnd` | 判断是否只有空白或已到字符串结尾 |
+| `mshell_Parse` | C11 按目标指针分派到 8、16、32、64 位有符号或无符号整数、`float`、`bool`。整数按十进制处理，前导零不改变进制，无符号数不接受正负号 |
+| `mshell_ParseHex` | 目标为无符号整数，允许裸十六进制或 `0x` 前缀 |
+| `mshell_ParseBool` | 接受小写 `true/false`、`on/off` 和 `1/0` |
+| `mshell_ParseFloat` | 允许正负号、一个小数点和至少一位数字，例如 `1`、`-0.05`、`+1.25`、`.5`、`1.` |
 
-`mshell_ParseFloat()` 接受普通十进制浮点数，允许正负号和一个小数点，
-至少有一位数字：`1`、`-0.05`、`+1.25`、`.5`、`1.` 均合法。
-不接受科学计数法（`1e-3`）、十六进制浮点、`NaN/Inf`、逗号小数点、
-`f` 或单位后缀；不提供 `double` 解析。脚本应显式输出固定小数格式，
-例如 Python 的 `f"{value:.6f}"`，并根据业务精度要求选择小数位数。
+转换返回 `MSHELL_PARSE_OK`、`MSHELL_PARSE_END`、`MSHELL_PARSE_INVALID`、`MSHELL_PARSE_RANGE` 或 `MSHELL_PARSE_BAD_ARGUMENT`，分别表示成功、无参数、格式错误、超范围和调用参数错误。失败时本次调用的游标和输出值保持不变。独立使用解析器时，C99 和 C++ 调用方可用 `mshell_ParseUint32` 等显式类型接口。
 
-浮点转换仅使用单精度运算，不依赖 `strtof/sscanf/powf`、堆或 locale。
-它面向命令参数，不保证所有长十进制输入都得到 `strtof` 的正确舍入结果；
-溢出返回 `RANGE`，极小数可能舍入到带符号的零，非正规数行为受目标浮点模式影响。
-业务仍需检查物理范围、零值、单位和设备状态；解析器不承担这些限制。
+浮点解析只用单精度运算，不支持 `double`、科学计数法、十六进制浮点、NaN、Inf、逗号小数点和单位后缀。脚本应按业务精度输出定点格式，例如 Python 的 `f"{value:.6f}"`。转换溢出返回 `MSHELL_PARSE_RANGE`。极小值可能舍入到带符号的零，非正规数受目标浮点模式影响。长十进制输入与 `strtof` 的舍入结果可能不同。
 
-数值转换会检查完整 token 和目标类型范围；`OK`、`END`、`INVALID`、
-`RANGE`、`BAD_ARGUMENT` 分别表示成功、没有参数、格式错误、超范围和
-调用参数错误。
+## 内置命令与输出去向
 
-每次解析失败都保持该次调用的游标和输出值。解析多参数命令时，先将值
-读入局部变量，所有解析、尾部参数和业务范围检查通过后再执行动作。
-`mshell_ConsumeWord()` 用于完整匹配子命令，`mshell_NextToken()` 返回
-不带 NUL 终止符的字符串视图，`mshell_AtEnd()` 用于拒绝多余参数。
-这些解析函数统一把空格和 Tab 视为分隔符。
+| 命令 | 行为 |
+| --- | --- |
+| `help` | 通过 Shell 列出已注册命令和帮助 |
+| `ver` | 通过 Shell 报告当前 Modus 版本，不受日志开关及掩码影响 |
+| `list` | 按调度顺序只读枚举对象和事件快照，不消费事件。标题和数据都通过当前 Shell 输出 |
+| `post <id_hex> <event_hex>` | ID 与事件掩码均为非零十六进制数。调用 `mbase_EventPost`，用法提示和投递结果都通过当前 Shell 输出 |
+| `log` 或 `log -I -T` | 通过 Shell 查看或翻转运行期日志位。各选项之间以空格或 Tab 分隔 |
 
-使用 `mshell_Write()` 向当前 Shell 后端发送 NUL 结尾字符串。回复不受
-日志等级掩码控制，也不依赖 RTT；未设置可用 IO 时不输出。它不提供
-格式化功能，带数值的日志仍可按需使用现有日志接口。
-
----
-
-## 4. 深入理解 RTT 控制块
-
-`mshell` 的数据交互依赖于 SEGGER RTT 的核心数据结构 `SEGGER_RTT_CB`（控制块）。
-
-### 4.1 控制块结构
-在中端侧，RTT 控制块被定义为：
-```c
-typedef struct {
-  char                    acID[16];          // 魔法字符串 "SEGGER RTT"
-  int                     MaxNumUpBuffers;   // 上行通道总数
-  int                     MaxNumDownBuffers; // 下行通道总数
-  SEGGER_RTT_BUFFER_UP    aUp[N];            // 发送缓存描述符
-  SEGGER_RTT_BUFFER_DOWN  aDown[N];          // 接收缓存描述符
-} SEGGER_RTT_CB;
-```
-`mshell` 默认复用的是 **Channel 0**（Terminal）。其底层缓存大小分别由
-`BUFFER_SIZE_UP` 和 `BUFFER_SIZE_DOWN` 配置，默认值为 1024 和 64 字节。
-缓存由 `SEGGER_RTT.c` 静态分配并在控制块中绑定。
-
-### 4.2 调试器如何找到它？
-调试器（如 J-Link）连接芯片后，会在 RAM 中全速搜索 `"SEGGER RTT"` 字符串。一旦找到，它就能读取 `aUp` 和 `aDown` 的指针及其读写偏移量（RdOff/WrOff），从而实现无需 CPU 干预的数据搬运。
-
----
-
-## 5. I/O 调用流分析
-
-`mshell` 的运行遵循严格的非阻塞轮询机制：
-
-```mermaid
-sequenceDiagram
-    participant Main as modus_Run
-    participant Poll as mshell_Poll
-    participant IO as Configured I/O backend
-    participant Cmd as Command Handler
-
-    Main->>Poll: mshell_Poll()
-    Poll->>IO: pfcnRead()
-    IO-->>Poll: 返回字符字节流
-    Poll->>Poll: 存入 achLine (行缓冲)
-    Note over Poll: 检测到 \r 或 \n
-    Poll->>Poll: dispatch (命令匹配)
-    Poll->>Cmd: 执行已注册的命令回调
-    Cmd->>IO: mshell_Write() / pfcnWrite()
-```
-
-**关键点：**
-- **Shell UI 输入/输出**：经过当前配置的 `mshell_io_t`；默认配置可使用 RTT，
-  自定义配置可使用 UART、USB CDC 或其他字节流。Shell 回复不经过日志过滤。
-- **并发安全**：RTT 通道的 `RdOff` 和 `WrOff` 被声明为 `volatile`，确保了 PC 端（通过 SWD 修改）和 MCU 端修改的可见性。
-
----
-
-## 6. 缓冲区对比 (开发者关注)
-
-| 缓冲区 | 角色 | 大小 | 备注 |
-| :--- | :--- | :--- | :--- |
-| **`_acUpBuffer`** | RTT 驱动层发送缓存 | 1024 Byte | 位于 `SEGGER_RTT.c`，承载控制台所有输出。 |
-| **`_acDownBuffer`** | RTT 驱动层接收缓存 | 64 Byte 默认 | `BUFFER_SIZE_DOWN` 可覆盖。 |
-| **`achLine`** | Shell 应用层行缓存 | 64 Byte 含 NUL | `MSHELL_LINE_SIZE` 可覆盖，默认最多接收 63 字节。超长行整行丢弃，不执行其前缀。 |
-
-Tab 会进入行缓冲并作为参数分隔符。行缓存满后，Shell 会忽略后续字符，
-直到收到换行，再报告超长并恢复接收下一条命令。
-
----
-
-## 7. 重要原则
-
-> [!IMPORTANT]
-> **I/O 非阻塞原则**：
-> 在手动实现 `mshell_io_t` 时，`pfcnRead` **必须** 立即返回 0（如果没有字符）。任何形式的阻塞读取都会导致整个 MODUS 调度循环挂起。
+五个内置命令的回复统一走当前 Shell。自定义命令与架构调试命令若使用日志或 `util_debug_Printf`，其输出仍由 Trace 后端负责。可在仓库根目录运行 `python src/mdebug/tests/run_tests.py` 检查解析、受损行恢复和命令输出。

@@ -3,7 +3,6 @@
 #include "mdebug/util_debug.h"
 
 #include <assert.h>
-#include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -18,14 +17,6 @@ static unsigned s_handler_calls;
 static unsigned s_wReadFault;
 static char s_last_args[MSHELL_LINE_SIZE];
 
-uint8_t g_chGLogMask = 0U;
-const struct {
-    uint8_t chPurpose;
-    uint8_t chInterface;
-    uint8_t chMajor;
-    uint8_t chMinor;
-} MODUSVersion = MODUS_VERSION;
-
 static const modus_base_t *s_ptFirst = NULL;
 
 /** @brief Read the fake registry. @return Its first object or NULL. */
@@ -36,20 +27,8 @@ const modus_base_t *mbase_First(void)
 
 int mbase_EventPost(uint32_t id, uint32_t event)
 {
-    (void)id;
-    (void)event;
-    return MODUS_SUCCESS;
-}
-
-void util_debug_Printf(const char *format, ...)
-{
-    char line[128] = {0};
-    va_list args;
-    va_start(args, format);
-    const int size = vsnprintf(line, sizeof(line), format, args);
-    va_end(args);
-    assert(size >= 0 && (size_t)size < sizeof(line));
-    mshell_Write(line);
+    assert(event == 0x80000000U);
+    return id == 4U ? MODUS_SUCCESS : MODUS_ENODEV;
 }
 
 static unsigned fake_read(char *buffer, unsigned capacity)
@@ -110,8 +89,8 @@ static void check_list(void)
     s_ptFirst = &high;
     feed_and_poll("list\r", 5U);
     assert(strstr(s_output, "MODUS objects:\r\n"
-                            "  id=0x4  event=0x8\r\n"
-                            "  id=0x1  event=0x2\r\n") != NULL);
+                            "  id=0x00000004  event=0x00000008\r\n"
+                            "  id=0x00000001  event=0x00000002\r\n") != NULL);
     assert(high.wEvent == 8U && low.wEvent == 2U);
     s_ptFirst = NULL;
 }
@@ -124,8 +103,21 @@ int main(void)
 
     assert(mshell_RegisterCmd((uintptr_t)&s_capture_command, 0U)
            == MODUS_SUCCESS);
+    const mshell_cmd_t bad = {.pchName = "bad"};
+    assert(mshell_RegisterCmd((uintptr_t)&bad, 0U) == MODUS_EINVAL);
     mshell_SetIO(&io);
+    g_chGLogMask = 0U;
     check_list();
+    feed_and_poll("ver\r", 4U);
+    char version[48];
+    (void)snprintf(version, sizeof(version), "MODUS v%d.%d.%d.%d\r\n",
+                   MODUS_PURPOSE, MODUS_INTERFACE_VERSION,
+                   MODUS_MAJOR_VERSION, MODUS_MINOR_VERSION);
+    assert(strstr(s_output, version) != NULL);
+    feed_and_poll("post 4 80000000\r", sizeof("post 4 80000000\r") - 1U);
+    assert(strstr(s_output, "Event 0x80000000 posted to id=0x00000004\r\n"));
+    feed_and_poll("post F 80000000\r", sizeof("post F 80000000\r") - 1U);
+    assert(strstr(s_output, "post failed: err=-19\r\n"));
     feed_and_poll("capture\tone two\r\n", strlen("capture\tone two\r\n"));
     assert(s_handler_calls == 1U);
     assert(strcmp(s_last_args, "one two") == 0);

@@ -12,7 +12,7 @@
 /*============================ PROTOTYPES ====================================*/
 
 /**
- * @brief Convert uint32 to hex string "0x12345678"
+ * @brief Convert uint32 to hex string "12345678"
  * @param wValue   input value
  * @param pchBuf   output buffer (>= 11 bytes)
  * @return pointer to pchBuf
@@ -20,7 +20,7 @@
 char *trace_fmt_hex32(uint32_t wValue, char *pchBuf);
 
 /**
- * @brief Convert uint16 to hex string "0x1234"
+ * @brief Convert uint16 to hex string "1234"
  * @param hwValue  input value
  * @param pchBuf   output buffer (>= 7 bytes)
  * @return pointer to pchBuf
@@ -28,7 +28,7 @@ char *trace_fmt_hex32(uint32_t wValue, char *pchBuf);
 char *trace_fmt_hex16(uint16_t hwValue, char *pchBuf);
 
 /**
- * @brief Convert uint8 to hex string "0x12"
+ * @brief Convert uint8 to hex string "12"
  * @param chValue  input value
  * @param pchBuf   output buffer (>= 5 bytes)
  * @return pointer to pchBuf

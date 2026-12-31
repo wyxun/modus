@@ -3,12 +3,12 @@
  * @brief Lightweight number-to-string conversion for MCU trace output
  *        (no stdio dependency, pure integer arithmetic)
  *
- * This file is compiled to empty when TRACE_USE_LIBC_PRINTF == 1 (PC builds).
+ * Shell replies use the integer formatters on both MCU and PC builds.
  */
 
 #include "trace_fmt.h"
 
-/* Only compile on MCU targets (non-printf path) */
+/* Float formatting is needed only by the non-printf trace path. */
 #ifndef TRACE_USE_LIBC_PRINTF
 #   if defined(_MSC_VER) || defined(_WIN32) || defined(__linux__) || defined(__APPLE__)
 #       define TRACE_USE_LIBC_PRINTF    1
@@ -16,8 +16,6 @@
 #       define TRACE_USE_LIBC_PRINTF    0
 #   endif
 #endif
-
-#if !TRACE_USE_LIBC_PRINTF
 
 /*============================ IMPLEMENTATION ================================*/
 
@@ -91,6 +89,7 @@ char *trace_fmt_int32(int32_t nValue, char *pchBuf)
  * Float conversion (integer split method)                                    *
  *----------------------------------------------------------------------------*/
 
+#if !TRACE_USE_LIBC_PRINTF
 char *trace_fmt_float(double dfValue, char *pchBuf, uint8_t chDecimals)
 {
     char *p = pchBuf;
