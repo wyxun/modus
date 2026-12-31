@@ -76,9 +76,16 @@ python tests/measure_time_codegen.py --baseline ../modus-0.6
 
 MPT 单实例入口多 18 B，其中含 8 B 标签地址常量。计入计时函数后，旧版经 `get_system_ms` 调用 64 位除法例程，新版经 `mtime_IsExpired` 调用 `mtime_Now`。这些函数在同一个程序中可共享，计算实际增量要比较两次链接后的段大小。
 
-### 临时 QEMU 轮询实验
+### 复现 QEMU 轮询实验
 
-另用 QEMU 8.2.2 用户模式运行脚本中的等待代码。这个临时实验不随静态脚本执行。将两版计时端口中的寄存器页从 `0xE000E000` 重定位到普通内存 `0x6000E000`，核对端口汇编仅改变地址高 16 位。配置 `CTRL=7`、`LOAD=Hz/1000-1`，固定 `VAL=Hz/2000`，每调用一次记账钩子推进 1 ms。两版在相同半周期相位取样，使毫秒和微秒判定落在相同边界。实际起点可能有亚毫秒偏移，旧版按整毫秒差判定，新版按微秒差判定。
+[measure_wait_qemu.py](../../tests/measure_wait_qemu.py) 复用同一份等待代码，在 QEMU 用户模式下执行。保留静态测量所需的 LLVM 工具链，另备 `qemu-arm-static` 或 `qemu-arm`。Windows 下可用 WSL 运行 QEMU。省略 `--baseline` 时只测 V0.7。两个命令按所在系统任选一个。
+
+```sh
+python -B tests/measure_wait_qemu.py --wsl Ubuntu --baseline ../modus-0.6
+python3 -B tests/measure_wait_qemu.py --baseline ../modus-0.6
+```
+
+本次使用 QEMU 8.2.2。将两版计时端口中的寄存器页从 `0xE000E000` 重定位到普通内存 `0x6000E000`，核对端口汇编仅改变地址高 16 位。配置 `CTRL=7`、`LOAD=Hz/1000-1`，固定 `VAL=Hz/2000`，每调用一次记账钩子推进 1 ms。两版在相同半周期相位取样，使毫秒和微秒判定落在相同边界。实际起点可能有亚毫秒偏移，旧版按整毫秒差判定，新版按微秒差判定。
 
 分别编译 `WAIT_COUNT=1` 和 `128`，用 `qemu-arm-static -cpu cortex-m4 -one-insn-per-tb -d exec,nochain` 记录从进入 `wait_scan` 到返回调用方之前的单指令翻译块进入次数。下表包含循环和被调用函数，170 MHz 和 200 MHz 两组结果相同。计数不反映硬件指令耗时、真实寄存器副作用或中断抢占。
 
