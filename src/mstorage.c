@@ -9,7 +9,13 @@
 #include <string.h>
 
 /* Clock requests a foreground comparison, never an unconditional save. */
-enum { MSTORAGE_CHECK_DIRTY = Modus_Event03 };
+enum {
+    MSTORAGE_CHECK_DIRTY = Modus_Event03,
+    /* Blank records must never authorize recovery of a failed lock. */
+    MSTORAGE_INITIAL_SAVE = Modus_Event04,
+};
+
+static const modus_interface_t s_tInterface;
 
 /* Only the startup binding is global. Each instance snapshots its device. */
 static mdi_flash_t *s_ptDefaultFlash = NULL;
@@ -110,6 +116,27 @@ static int mstorage_Load(mstorage_t *ptThis, bool *pbBlank)
     return MODUS_SUCCESS;
 }
 
+/** @brief Propagate controller state on failure or successful recovery only.
+ * @param ptFlash Shared board descriptor.
+ * @param bFailed True if no I/O is safe until an explicit relock succeeds.
+ * @note The registry is immutable here. Only foreground callbacks use this
+ * state. Keep the last error until each record has performed its own I/O. */
+static void mstorage_SetLockFailure(const mdi_flash_t *ptFlash, bool bFailed)
+{
+    for (const modus_base_t *it = mbase_First(); it; it = it->ptNext) {
+        if (it->ptInterface != &s_tInterface) {
+            continue;
+        }
+        mstorage_t *ptPeer = (mstorage_t *)it->wParent;
+        if (ptPeer->tStorageObject.ptFlash == ptFlash) {
+            ptPeer->bLockFailed = bFailed;
+            if (bFailed) {
+                ptPeer->nLastError = MODUS_EIO;
+            }
+        }
+    }
+}
+
 /** @brief Erase or replace a record and always relock after unlocking.
  * @param ptThis Storage instance. @param bReset Leave Flash erased.
  * @param hwCrc Payload checksum for a save, ignored on reset.
@@ -127,7 +154,7 @@ static int mstorage_Write(mstorage_t *ptThis, bool bReset, uint16_t hwCrc)
         if (mdi_flash_Lock(ptFlash) < 0) {
             return MODUS_EIO;
         }
-        ptThis->bLockFailed = false;
+        mstorage_SetLockFailure(ptFlash, false);
     }
     if (mdi_flash_Unlock(ptFlash) < 0) {
         return MODUS_EIO;
@@ -143,8 +170,10 @@ static int mstorage_Write(mstorage_t *ptThis, bool bReset, uint16_t hwCrc)
         }
     }
     const int32_t nLock = mdi_flash_Lock(ptFlash);
-    ptThis->bLockFailed = nLock < 0;
-    if (nResult < 0 || ptThis->bLockFailed) {
+    if (nLock < 0) {
+        mstorage_SetLockFailure(ptFlash, true);
+    }
+    if (nResult < 0 || nLock < 0) {
         MLOGF(E, "MStorage: Flash update failed (%d/%d).\n",
               (int)nResult, (int)nLock);
         return MODUS_EIO;
@@ -179,7 +208,7 @@ static int mstorage_Run(uintptr_t wObjectAddr)
         return ptThis->nLastError;
     }
 
-    const bool bSave = (wEvent & Event_Storage) != 0U;
+    const bool bSave = (wEvent & (Event_Storage | MSTORAGE_INITIAL_SAVE)) != 0U;
     const bool bLoad = (wEvent & Event_GetData) != 0U;
     const bool bCheck = (wEvent & MSTORAGE_CHECK_DIRTY) != 0U &&
                         !ptThis->bAutoSaveSuspended && !bLoad;
@@ -288,7 +317,7 @@ int mstorage_Init(uintptr_t wObjectAddr, uintptr_t wObjectCfgAddr)
     };
     nRet = mbase_Init(&ptThis->tBase, &tBaseCfg);
     if (nRet == MODUS_SUCCESS && bBlank) {
-        return mbase_EventPost(wId, Event_Storage);
+        return mbase_EventPost(wId, MSTORAGE_INITIAL_SAVE);
     }
     return nRet;
 }

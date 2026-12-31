@@ -27,7 +27,7 @@ def main():
              "src/mbase.c", "-Wl,-T,tests/init_infos.ld", "-o", binary],
             cwd=ROOT, env=env, check=True,
         )
-        for args in [[], ["read-error"], ["crc-error"]]:
+        for args in [[], ["read-error"], ["crc-error"], ["shared-device"]]:
             subprocess.run([binary, *args], cwd=directory,
                            env=env, check=True, timeout=15)
     print("MStorage startup, multi-instance and persistence checks passed")

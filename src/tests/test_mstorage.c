@@ -20,6 +20,7 @@ typedef struct {
     uint32_t wReads;
     uint32_t wWrites;
     uint32_t wErases;
+    uint32_t wLocks;
     bool bReadError;
     bool bShortRead;
     bool bCorruptRead;
@@ -47,6 +48,7 @@ static int32_t test_Lock(void *pDevice)
 {
     test_flash_t *ptDev = pDevice;
     assert(ptDev->bUnlocked);
+    ++ptDev->wLocks;
     if (ptDev->bLockError) {
         return MODUS_EIO;
     }
@@ -236,6 +238,58 @@ static void test_Extra(void)
     assert(s_achExtra[0] == 0xA5U);
 }
 
+/** @brief Verify lock failure isolates a device, including its other records.
+ * @param ptBoard Default device shared with the primary record.
+ * @param ptShared Memory behind the default device.
+ * @param ptOther Independent device behind the second record. */
+static void test_SharedDevice(modus_t *ptBoard, test_flash_t *ptShared,
+                              test_flash_t *ptOther)
+{
+    static mstorage_t tPeer;
+    static uint8_t achPeer[11] = "123456789";
+    const mstorage_data_t tData = {
+        .ptFlash = ptBoard->ptAppFlash, .wFlashAddr = 4096U,
+        .pchStorageStartAddr = achPeer, .hwStorageLength = 9U,
+    };
+    const mstorage_cfg_t tCfg = {
+        .ptStorageObject = &tData, .wId = EXTRA_ID, .hwStorageTimeOut = 1U,
+    };
+    assert(mstorage_Init((uintptr_t)&tPeer, (uintptr_t)&tCfg) == MODUS_SUCCESS);
+    assert(modus_Init(ptBoard) == MODUS_SUCCESS);
+    assert(tPeer.tStorageObject.ptFlash == tPrimary.tStorageObject.ptFlash);
+    assert(ptShared->wReads == 2U);
+    ptShared->bLockError = true;
+    assert(mbase_EventPost(SECOND_ID, Event_Storage) == MODUS_SUCCESS);
+    modus_Run(); /* Peer saves first. Primary's blank record must not retry. */
+    assert(ptShared->wErases == 1U && ptShared->wLocks == 1U);
+    assert(ptShared->bUnlocked && ptOther->wWrites == 1U);
+    assert(tPeer.bLockFailed && tPrimary.bLockFailed && !tSecond.bLockFailed);
+    assert(tPeer.nLastError == MODUS_EIO && tPrimary.nLastError == MODUS_EIO);
+    assert(mbase_EventPost(MODUS_STORAGE, Event_GetData) == MODUS_SUCCESS);
+    modus_Clock();
+    modus_Run();
+    assert(ptShared->wErases == 1U && ptShared->wReads == 2U);
+    assert(ptShared->wLocks == 1U);
+
+    /* Only an explicit command can attempt to re-lock the shared controller. */
+    assert(mbase_EventPost(MODUS_STORAGE, Event_Storage) == MODUS_SUCCESS);
+    modus_Run();
+    assert(ptShared->wLocks == 2U && ptShared->wErases == 1U);
+    ptShared->bLockError = false;
+    assert(mbase_EventPost(MODUS_STORAGE, Event_Storage) == MODUS_SUCCESS);
+    modus_Run();
+    assert(ptShared->wLocks == 4U && ptShared->wErases == 2U);
+    assert(!ptShared->bUnlocked && !tPrimary.bLockFailed && !tPeer.bLockFailed);
+    assert(tPrimary.nLastError == MODUS_SUCCESS);
+    assert(memcmp(ptShared->achData, s_achRecord, sizeof(s_achRecord)) == 0);
+    assert(memcmp(ptShared->achData + 4096U, s_achRecord, sizeof(s_achRecord)) == 0);
+    /* Peer may now read the saved data without issuing another Lock. */
+    assert(mbase_EventPost(EXTRA_ID, Event_GetData) == MODUS_SUCCESS);
+    modus_Run();
+    assert(ptShared->wReads == 3U && tPeer.nLastError == MODUS_SUCCESS);
+    assert(ptShared->wLocks == 4U && ptShared->wErases == 2U);
+}
+
 /** @brief Exercise actual init records, event delivery and clock isolation.
  * @param argc Extra argument selects failed startup.
  * @param argv Unused. @return Zero on success. */
@@ -253,6 +307,10 @@ int main(int argc, char **argv)
     assert(mstorage_Init((uintptr_t)&tPrimary, (uintptr_t)&tPrimaryCfg)
            == MODUS_ENODEV);
     assert(mbase_EventPost(MODUS_STORAGE, Event_Storage) == MODUS_ENODEV);
+    if (argc > 1 && strcmp(argv[1], "shared-device") == 0) {
+        test_SharedDevice(&tModus, &tFirst, &tOther);
+        return 0;
+    }
     if (argc > 1 && strcmp(argv[1], "crc-error") == 0) {
         tOther.bCorruptRead = true;
         s_achSecond[0] = 0x77U;

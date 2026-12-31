@@ -62,8 +62,10 @@ typedef struct {
  * Since V0.7, N nonzero timeout ticks request a foreground CRC check every
  * N Clock calls. V0.6 waited one extra tick. Zero disables automatic saves.
  * Failed saves retry at the next enabled check if relocking succeeded.
- * A lock failure blocks I/O until an explicit Event_Storage or
- * Event_ResetDefault successfully relocks the device before retrying.
+ * Share a single mdi_flash_t for records on the same controller. A failed
+ * lock blocks all records on that descriptor, including initial saves.
+ * Only an explicit Event_Storage or Event_ResetDefault can relock it.
+ * Each record retains its last error until its next I/O operation.
  * Reset wins over coalesced requests and suppresses automatic saves until
  * reboot or a successful explicit Event_Storage.
  */
