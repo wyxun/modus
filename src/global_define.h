@@ -62,6 +62,8 @@
 #define MODUS_ENODEV         -19
 #define MODUS_EFAIL          -20
 #define MODUS_EMAX           -21
+#define MODUS_ETIMEDOUT      -22
+#define MODUS_ECANCELED      -23
 
 // Define events
 typedef enum {
