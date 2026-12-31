@@ -80,7 +80,6 @@ void mtime_DelayMs(uint32_t ms);
 - `mtime_Now` 返回 32 位微秒。`mtime_NowMs` 是独立毫秒视图，不能用已经回绕的微秒数除以一千代替。`mtime_RawNow` 的单位由 `mtime_RawFrequency` 给出。MDI 直接绑定原始计数。
 - `MTIME_US(n)`、`MTIME_MS(n)` 接收非负间隔，溢出饱和到 `UINT32_MAX`，实际业务必须给轮询留余量。`mtime_IsExpired` 用无符号差比较，不修改起点，零立即到期。阻塞延时只给必要的同步板级流程，MPT 用 `MPT_DELAY`。
 - 主机可用 `-DMTIME_RAW_SOURCE=board_ReadRaw` 注入 `uint64_t board_ReadRaw(void)`，返回单调原始 Tick，频率与初始化参数一致。所有翻译单元配置一致。自定义源使用期间不能跨 64 位物理回绕，起点接近上限时先由板级减掉初始偏移。
-
 - CH592 使用 HCLK 驱动的向上计数 SysTick，自动重装、开启中断、`CMP = Hz / 1000 - 1`，高位清零。`mtime_OnSysTick` 独占清 `SR`，不要在入口再次清除。其他裸机 RISC-V 若硬件不匹配须显式指定 `MTIME_RAW_SOURCE`。主机默认用 Windows 性能计数器或 POSIX 单调时钟。
 - 初始化前读数和频率为 0，阻塞延时不等待。尚未接管时遇到 pending，先让正常处理程序完成本拍再尝试接入，禁止清除标志掩盖错误。已经接管后相同频率重复初始化保持原基准，换频返回失败。
 
@@ -128,4 +127,4 @@ MPT_TASK static mpt_result_t start(sensor_t *s, mpt_action_t a)
 
 使用 `modus.mk` 提供的 `MODUS_SRCS`、`MODUS_INCLUDES`、`MODUS_CFLAGS`。所有模块使用同一配置、重新全量编译。打开优化或 LTO 时须用最终发布配置运行 MPT、启动表和错误路径的回归。GNU ld 示例见 `tests/init_infos.ld`，嵌入式脚本把记录对齐后放入只读段，不照搬主机地址。Keil 需保留 `init_infos` 执行域及其 Base/Limit 符号。Arm Compiler 6.21 开启 LTO 时，按符号保留 `--keep=init_info_*`、`--keep=shell_init_*` 和 `--keep=SysTick_Handler`。检查输出的 map 和向量表。自定义命名的表项也必须保留。
 
-`MODUS_HOST=1` 选择主机构建，Windows GNU ld 使用 `tests/init_infos.ld` 保持空表合法。板级三个 MDI 函数都由应用提供时可定义 `MODUS_EXTERNAL_MDI=1`，MinGW 下应显式选择。`MODUS_USE_ASSERT=1` 提供默认停止处理，ELF 板级可覆盖 `assert_failed`。启用日志和 Shell 的非主机工程才由 `modus.mk` 选择架构调试命令。使用板级异常处理时全工程统一设置 `CORE_DEBUG_OVERRIDE_FAULT_HANDLER`。RISC-V 的异常入口调用 `mdebug_riscv_DumpException` 时须确保调试实现已链接，裁剪配置由板级保留自己的异常处理。
+`MODUS_HOST=1` 选择主机构建，Windows GNU ld 使用 `tests/init_infos.ld` 保持空表合法。板级三个 MDI 函数都由应用提供时可定义 `MODUS_EXTERNAL_MDI=1`，MinGW 下应显式选择。`MODUS_USE_ASSERT=1` 提供默认停止处理，ELF 板级可覆盖 `assert_failed`。启用日志和 Shell 的非主机工程才由 `modus.mk` 选择架构调试命令。手工维护工程文件时，仅启用 Shell 也要编译 `trace_fmt.c`，内置回复走当前控制台。使用板级异常处理时全工程统一设置 `CORE_DEBUG_OVERRIDE_FAULT_HANDLER`。RISC-V 的异常入口调用 `mdebug_riscv_DumpException` 时须确保调试实现已链接，裁剪配置由板级保留自己的异常处理。

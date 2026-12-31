@@ -10,7 +10,6 @@
 - [ ] 删除 `MBLINFO_ENABLE`、`MODUS_MBLINFO`、`MODUS_ID_BLM` 及 `MBLINFO_*` 专用定义。需要旧引导信息的产品先在 V0.6 保持原协议，再单独规划板级协议。不能把常量中的 1 KiB 直接计为可用空间。
 - [ ] `mcoroutine_Init/Run/Insert` 的旧弱实现已退役。迁移实际任务到拥有其上下文的 Class 或 Driver。帧率固定的硬件业务仍由 ISR 驱动。
 - [ ] 保留 C11 日志标量和缓冲区转换，带格式字符串的调用用 `MLOGF`。没有 Shell 的构建单独验证仅日志模式。不要再使用 PLOOC 接口声明宏。
-
 - [ ] 移除 `riscv_shim.c`、`MODUS_NO_RISCV_SHIM` 和相关源码清单。旧文件包含返回常量的软浮点占位函数。使用与目标 ISA、ABI 匹配的 libc 及 libgcc 或 compiler-rt，`-nostdlib` 工程须显式提供需要的符号并检查 map。
 - [ ] 原全局 `this` 改用函数内的强类型对象指针。`modus.h` 不再提供或改写 `__disable_irq` 等 CMSIS 名称。需要临界区时按[接口约定](interfaces.md)保存、恢复原屏蔽状态。
 - [ ] 对照 ELF 检查每个异常入口仅有一个实现。板级覆盖宏必须全工程一致。架构调试模块只在非主机同时开启 Shell 与日志时由 `modus.mk` 加入。关闭时由板级提供必要的异常入口和处理逻辑。
