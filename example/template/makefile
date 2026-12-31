@@ -1,71 +1,45 @@
-MODUS_DIR := ../../modus
-MODUS_UTL_DIR := ../../modus/utilities
-MODUS_THREEPART_PLOOC = ../../lib/plooc
-MODUS_THREEPART_PERF = ../../lib/perf_counter
-BUILD_DIR := build
-TARGET := $(BUILD_DIR)/example
+MODUS_ROOT ?= ../..
+MODUS_HOST := 1
+include $(MODUS_ROOT)/modus.mk
 
-CC := clang
-CXX := clang++
+CC := gcc
+CFLAGS ?= -O2 -Wall -Wextra -Werror
+HOST_FLAGS = -std=gnu11 -DMTIME_RAW_SOURCE=template_ClockRaw $(CPPFLAGS) \
+             $(MODUS_INCLUDES) $(MODUS_CFLAGS) $(CFLAGS)
+SOURCES := main.c template_class.c template_driver.c $(MODUS_SRCS)
 
-DEFS := -D_XOPEN_SOURCE=700 -DLINUX_POSIX
-# -lrt:timer
-# Link with rt and pthread (pthread provides pthread_sigmask)
-LDFLAGS := -fno-autolink -Wall -lrt -lpthread
-CFLAGS := -std=gnu11 -W -Ofast -Wno-implicit-function-declaration -Wno-unused-parameter -Wno-int-to-pointer-cast -Wno-sign-compare
-CFLAGS += -Wno-compare-distinct-pointer-types
-CFLAGS += -pthread
-# 支持 debug 模式
-DEBUG ?= 0
+# Retain the registration table even with LTO and section GC.
+LINK_SCRIPT := -Wl,-T,$(MODUS_ROOT)/tests/init_infos.ld
 
-ifeq ($(DEBUG),1)
-CFLAGS := -std=gnu11 -W -g -O0 -DDEBUG -Wno-implicit-function-declaration -Wno-unused-parameter -Wno-int-to-pointer-cast -Wno-sign-compare
-CFLAGS += -Wno-compare-distinct-pointer-types
-CFLAGS += -pthread
-LDFLAGS := -fno-autolink -Wall -lrt -lpthread
-TARGET := $(BUILD_DIR)/example_debug
+ifeq ($(OS),Windows_NT)
+    SHELL := cmd.exe
+    EXE := .exe
 endif
+TARGET := build/template_demo$(EXE)
+CALIBRATION := build/calibration$(EXE)
 
-CFLAGS += -I$(MODUS_DIR) -I/usr/include \
--I$(MODUS_DIR)/gdi \
--I$(MODUS_UTL_DIR) \
--I$(MODUS_THREEPART_PERF) \
--I$(MODUS_THREEPART_PLOOC)\
--I.
+.PHONY: all run calibration test clean
+all: | build
+	$(CC) $(HOST_FLAGS) $(SOURCES) $(LINK_SCRIPT) \
+	    $(LDFLAGS) $(LDLIBS) -o $(TARGET)
 
-CFLAGS += -D__PERFC_USE_PORTING__=1  
-CFLAGS += -D__PERFC_USE_USER_CUSTOM_PORTING__=1  
-CFLAGS += -D__PERFC_CFG_DISABLE_DEFAULT_SYSTICK_PORTING__=1  
-CFLAGS += -D__PERFC_CFG_PORTING_INCLUDE__=\"perfc_port_user.h\"
-CFLAGS += -D__C_LANGUAGE_EXTENSIONS_PERFC_PT__=1
-CFLAGS += -D__C_LANGUAGE_EXTENSIONS_PERFC_COROUTINE__=0
-CFLAGS += -D__COMPILER_HAS_GNU_EXTENSIONS__=1
+build:
+	mkdir build
 
-SOURCES += $(foreach dir, $(MODUS_DIR), $(wildcard $(dir)/*.c))
-SOURCES += $(foreach dir, $(MODUS_UTL_DIR), $(wildcard $(dir)/*.c))
-SOURCES += $(MODUS_THREEPART_PERF)/perf_counter.c
-SOURCES += main.c example.c template.c perfc_port_user.c
+run: all
+	./$(TARGET)
 
-OBJECTS := $(patsubst %.c,$(BUILD_DIR)/%.o,$(notdir $(SOURCES)))
+calibration: | build
+	$(CC) $(HOST_FLAGS) calibration.c $(MODUS_ROOT)/src/mtime.c \
+	    $(LDFLAGS) $(LDLIBS) -o $(CALIBRATION)
+	./$(CALIBRATION)
 
-all: $(BUILD_DIR) $(TARGET)
+test: run calibration
 
-$(BUILD_DIR):
-	mkdir -p $(BUILD_DIR)
-
-$(TARGET): $(OBJECTS)
-	$(CC) $(CFLAGS) $(LDFLAGS) $^ -o $@
-
-$(BUILD_DIR)/%.o: %.c
-	$(CC) $(CFLAGS) $(DEFS) -c $< -o $@
-$(BUILD_DIR)/%.o: $(MODUS_DIR)/%.c
-	$(CC) $(CFLAGS) $(DEFS) -c $< -o $@
-$(BUILD_DIR)/%.o: $(MODUS_UTL_DIR)/%.c
-	$(CC) $(CFLAGS) $(DEFS) -c $< -o $@
-$(BUILD_DIR)/%.o: $(MODUS_THREEPART_PERF)/%.c
-	$(CC) $(CFLAGS) $(DEFS) -c $< -o $@
 clean:
-	rm -rf $(BUILD_DIR)
-
-printf_value:
-	@echo $(info HFILE files is '$(HFILE)')
+ifeq ($(OS),Windows_NT)
+	if exist build\template_demo.exe del build\template_demo.exe
+	if exist build\calibration.exe del build\calibration.exe
+else
+	$(RM) $(TARGET) $(CALIBRATION)
+endif

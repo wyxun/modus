@@ -1,117 +1,124 @@
-#include <stdint.h>
-#include <string.h>
-#include <fcntl.h>
-#include "example.h"
-#include "template.h"
-#include "mstorage.h"
-#include "mdebug/util_debug.h"
-
-/*============================ MSHELL 使用示例 (不影响编译) ===================*/
-/*
- * mshell 已通过 modus_Run() 自动轮询，无需手动调用。
- * 只需在 modus_Init() 之后注册自定义命令：
- *
- *   #include "mdebug/mshell.h"
- *
- *   static void cmd_mytest(const char *args) {
- *       MLOGF(I, "args: %s\r\n", args);
- *   }
- *   static const mshell_cmd_t s_tCmdMyTest = {
- *       "mytest", cmd_mytest, "Run my test"
- *   };
- *
- *   modus_Init(&tModus);
- *   mshell_RegisterCmd(&s_tCmdMyTest);
- *
- * 运行期控制日志级别（通过 RTT Viewer 输入）：
- *   log -I      关闭/恢复 INFO 打印（toggle）
- *   log -D      关闭/恢复 DEBUG 打印（toggle）
- *   log -I -D   同时切换多个级别
- *   log         查看当前各级别开关状态
- *
- * g_chGLogMask 启动时默认值由 MLOG_MASK_DEFAULT 决定（默认全开 0x1F）；
- * 可在 userconfig.h 中覆盖（如仅保留 E+W：#define MLOG_MASK_DEFAULT 0x03u）。
- *
- * 替换为 UART 后端（非 RTT）：
- *   static unsigned uart_read(char *buf, unsigned size) { ... }  // 非阻塞
- *   static void uart_write(const char *buf, unsigned size) { ... }
- *   static const mshell_io_t s_tUartIO = { uart_read, uart_write };
- *   mshell_SetIO(&s_tUartIO);   // 在 modus_Init() 前或后均可
+/**
+ * @file    main.c
+ * @brief   Run two sensors on a deterministic clock and check their output.
+ * @author  MODUS contributors
+ * @date    2026-12-31
  */
+#include "template_class.h"
+#include <stdio.h>
+#include <stdlib.h>
 
-/*============================ VIRTUAL FLASH FOR PC ==========================*/
-static uint8_t s_chVirtualFlash[2048];
+#define SENSOR_A_ID (((uint32_t)MODUS_ID_SENSOR << MODUS_ID_BASEOFFSET) | 1U)
+#define SENSOR_B_ID (((uint32_t)MODUS_ID_SENSOR << MODUS_ID_BASEOFFSET) | 2U)
 
-static int32_t pc_flash_erase(void *pPriv, uint32_t wAddr, uint32_t wSize)
+static template_port_t s_tPortA = {.hwInput = 7U};
+static template_port_t s_tPortB = {.hwInput = 5U};
+static mtime_raw_t s_lNowUs;
+
+mtime_raw_t template_ClockRaw(void);
+
+MODUS_DECLARE_OBJECT(template_class, SensorA,
+    .wId = SENSOR_A_ID,
+    .tDriverCfg = {.ptPort = &s_tPortA, .wPeriodUs = MTIME_US(10U)},
+)
+MODUS_DECLARE_OBJECT(template_class, SensorB,
+    .wId = SENSOR_B_ID,
+    .tDriverCfg = {.ptPort = &s_tPortB, .wPeriodUs = MTIME_US(6U)},
+)
+
+/** @brief Supply the selected 1 MHz test clock.
+ *  @return Elapsed microseconds. */
+mtime_raw_t template_ClockRaw(void)
 {
-    if (wAddr + wSize > sizeof(s_chVirtualFlash)) return -1;
-    memset(&s_chVirtualFlash[wAddr], 0xFF, wSize);
-    return 0;
+    return s_lNowUs;
 }
 
-static int32_t pc_flash_write(void *pPriv, uint32_t wAddr, const uint8_t *pchData, uint32_t wLen)
+/** @brief Execute one foreground pass.
+ *  @param lNowUs New test time in microseconds. */
+static void template_PollAt(mtime_raw_t lNowUs)
 {
-    if (wAddr + wLen > sizeof(s_chVirtualFlash)) return -1;
-    memcpy(&s_chVirtualFlash[wAddr], pchData, wLen);
-    return 0;
+    s_lNowUs = lNowUs;
+    modus_Run();
 }
 
-static int32_t pc_flash_read(void *pPriv, uint32_t wAddr, uint8_t *pchBuf, uint32_t wLen)
+#define CHECK(expr) do {                                                  \
+    if (!(expr)) {                                                        \
+        (void)fprintf(stderr, "main.c:%d: %s\n", __LINE__, #expr);        \
+        return EXIT_FAILURE;                                              \
+    }                                                                     \
+} while (0)
+
+/** @brief Exercise the public event and message paths.
+ *  @return EXIT_SUCCESS on success, EXIT_FAILURE on the first mismatch. */
+int main(void)
 {
-    if (wAddr + wLen > sizeof(s_chVirtualFlash)) return -1;
-    memcpy(pchBuf, &s_chVirtualFlash[wAddr], wLen);
-    return 0;
-}
+    modus_t tModus = {0};
+    uint8_t chGain = 2U;
+    CHECK(mtime_Init(1000000U));
+    CHECK(modus_Init(&tModus) == MODUS_SUCCESS);
 
-static int32_t pc_flash_unlock(void *pPriv) { return 0; }
-static int32_t pc_flash_lock(void *pPriv)   { return 0; }
+    /* Two messages can share one notification. Each Run takes one. */
+    CHECK(mbase_MessagePostToRing(SENSOR_A_ID, &chGain, 1U) == 0);
+    chGain = 3U;
+    CHECK(mbase_MessagePostToRing(SENSOR_A_ID, &chGain, 1U) == 0);
+    chGain = 4U;
+    CHECK(mbase_MessagePostToRing(SENSOR_B_ID, &chGain, 1U) == 0);
+    CHECK(mbase_EventPost(SENSOR_A_ID, TEMPLATE_START) == 0);
+    template_PollAt(0U);
+    CHECK(tSensorA.tDriver.chGain == 2U && tSensorB.tDriver.chGain == 4U);
+    CHECK(tSensorB.tState == TEMPLATE_IDLE);
+    CHECK(mbase_EventPost(SENSOR_B_ID, TEMPLATE_START) == 0);
+    template_PollAt(1U);
+    CHECK(tSensorA.tDriver.chGain == 3U);
+    template_PollAt(7U);
+    CHECK(s_tPortA.wSamples == 0U && s_tPortB.wOutput == 20U);
 
-static mdi_flash_t s_tFlash = {
-    .pPriv    = NULL,
-    .fnErase  = pc_flash_erase,
-    .fnWrite  = pc_flash_write,
-    .fnRead   = pc_flash_read,
-    .fnUnlock = pc_flash_unlock,
-    .fnLock   = pc_flash_lock,
-};
+    /* Cancel A's wait before 10 us. Restart at 11 us, due at 21 us. */
+    CHECK(mbase_EventPost(SENSOR_A_ID, TEMPLATE_STOP) == 0);
+    template_PollAt(8U);
+    CHECK(mbase_EventPost(SENSOR_A_ID, TEMPLATE_STOP) == 0);
+    template_PollAt(10U);
+    CHECK(s_tPortA.wSamples == 0U && s_tPortA.wStops == 1U);
+    CHECK(mbase_EventPost(SENSOR_A_ID, TEMPLATE_START) == 0);
+    template_PollAt(11U);
+    template_PollAt(13U);
+    CHECK(mbase_EventPost(SENSOR_A_ID, TEMPLATE_START) == 0);
+    template_PollAt(19U);
+    CHECK(s_tPortB.wSamples == 3U && s_tPortB.wStops == 0U);
+    template_PollAt(20U);
+    CHECK(s_tPortA.wSamples == 0U);
+    template_PollAt(21U);
+    CHECK(s_tPortA.wSamples == 1U && s_tPortA.wOutput == 21U);
+    template_PollAt(25U);
+    s_tPortA.hwInput = 8U;
+    template_PollAt(31U);
+    CHECK(s_tPortA.wSamples == 2U && s_tPortA.wOutput == 24U);
+    CHECK(s_tPortB.wSamples == 5U && s_tPortB.wOutput == 20U);
 
-/*============================ STORAGE OBJECT ================================*/
-/* Note: mstorage appends 2 bytes of CRC at the end of the buffer */
-uint16_t g_hwSystemDataArrary[16 + 1] = {0};
-
-mstorage_data_t tSysData = {
-    .ptFlash             = &s_tFlash,
-    .wFlashAddr          = 0,
-    .pchStorageStartAddr = (uint8_t *)g_hwSystemDataArrary,
-    .hwStorageLength     = 16 * sizeof(uint16_t),
-};
-
-MODUS_DECLARE_OBJECT(mstorage, MStorage, 
-    .ptStorageObject  = &tSysData,
-    .hwStorageTimeOut = 100, // 100ms cycle
-);
-
-/* GLOBAL MODUS CONFIGURATION */
-modus_t tModus = {
-    .ptAppFlash = &s_tFlash,
-};
-
-int main()
-{   
-    // example hardware init
-    MLOG(I, "Starting Template Example...\n");
-    
-    modus_Init(&tModus);
-    MLOG(I, "Entering main loop.\n");
-    while (1)
-    {
-        modus_Run();
-    }
-
-    return MODUS_SUCCESS;
-}
-
-void timer_handler(int signum)
-{
-    modus_Clock();
+    /* A fault stops the output and requires an explicit reset. */
+    s_tPortB.bFault = true;
+    template_PollAt(37U);
+    CHECK(tSensorB.nFault == MODUS_EIO && s_tPortB.wOutput == 0U);
+    CHECK(mbase_EventPost(SENSOR_B_ID, TEMPLATE_RESET) == 0);
+    template_PollAt(37U);
+    CHECK(tSensorB.tState == TEMPLATE_ERROR);
+    s_tPortB.bFault = false;
+    CHECK(mbase_EventPost(SENSOR_B_ID, TEMPLATE_START) == 0);
+    template_PollAt(38U);
+    CHECK(tSensorB.tState == TEMPLATE_ERROR && s_tPortB.wStops == 1U);
+    CHECK(mbase_EventPost(SENSOR_B_ID, TEMPLATE_RESET) == 0);
+    template_PollAt(39U);
+    CHECK(tSensorB.tState == TEMPLATE_IDLE && tSensorB.nFault == 0);
+    CHECK(mbase_EventPost(SENSOR_B_ID, TEMPLATE_START) == 0);
+    template_PollAt(40U);
+    CHECK(mbase_EventPost(SENSOR_A_ID, TEMPLATE_START | TEMPLATE_STOP) == 0);
+    template_PollAt(41U);
+    CHECK(s_tPortA.wSamples == 2U && s_tPortA.wOutput == 0U);
+    template_PollAt(46U);
+    CHECK(s_tPortB.wSamples == 6U && s_tPortB.wOutput == 20U);
+    CHECK(mbase_EventPost(SENSOR_B_ID, TEMPLATE_STOP) == 0);
+    template_PollAt(47U);
+    CHECK(s_tPortA.wStops == 2U && s_tPortB.wStops == 2U);
+    (void)puts("PASS SensorA + SensorB: ring, sampling, restart, reset");
+    return EXIT_SUCCESS;
 }

@@ -1,62 +1,25 @@
-MODUS_DIR := ../../modus
-MODUS_UTL_DIR := ../../modus/utilities
-MODUS_THREEPART_PLOOC = ../../lib/plooc
-MODUS_THREEPART_PERF = ../../lib/perf_counter
-BUILD_DIR := build
-TARGET := $(BUILD_DIR)/demo
+# Linux / WSL, local MShell console and a separate binary UART.
+MODUS_ROOT ?= ../..
+MODUS_HOST := 1
+MSHELL_ENABLE := 1
+MODUS_USE_LOG := 1
+MODUS_CLASS_CLOCK_ENABLE := 0
+include $(MODUS_ROOT)/modus.mk
 
-CC := clang
-CXX := clang++
+TARGET := build/demo
+PYTHON ?= python3
+CFLAGS ?= -O2 -Wall -Wextra -Werror
 
-DEFS := -D_XOPEN_SOURCE=700 -DLINUX_POSIX -DTRACE_USE_LIBC_PRINTF=1
+.PHONY: all test clean
+all:
+	mkdir -p build
+	$(CC) -std=gnu11 -DLINUX_POSIX $(CPPFLAGS) $(MODUS_INCLUDES) \
+	    $(MODUS_CFLAGS) $(CFLAGS) main.c $(MODUS_SRCS) \
+	    -Wl,-T,$(MODUS_ROOT)/tests/init_infos.ld $(LDFLAGS) $(LDLIBS) \
+	    -o $(TARGET)
 
-# -lrt:timer
-# Link with rt and pthread (pthread provides pthread_sigmask)
-LDFLAGS := -fno-autolink -Wall -lrt -lpthread
-CFLAGS := -std=gnu11 -W -O0 -Wno-implicit-function-declaration -Wno-unused-parameter -Wno-int-to-pointer-cast -Wno-sign-compare
-CFLAGS += -Wno-compare-distinct-pointer-types
-CFLAGS += -pthread
-CFLAGS += -I$(MODUS_DIR) -I/usr/include \
--I$(MODUS_UTL_DIR) \
--I$(MODUS_THREEPART_PERF) \
--I$(MODUS_THREEPART_PLOOC) \
--I.
-
-CFLAGS += -D__PERFC_USE_PORTING__=1  
-CFLAGS += -D__PERFC_USE_USER_CUSTOM_PORTING__=1  
-CFLAGS += -D__PERFC_CFG_DISABLE_DEFAULT_SYSTICK_PORTING__=1  
-CFLAGS += -D__PERFC_CFG_PORTING_INCLUDE__=\"perfc_port_user.h\"
-CFLAGS += -D__C_LANGUAGE_EXTENSIONS_PERFC_PT__=1
-CFLAGS += -D__C_LANGUAGE_EXTENSIONS_PERFC_COROUTINE__=0
-CFLAGS += -D__COMPILER_HAS_GNU_EXTENSIONS__=1
-
-SOURCES += $(foreach dir, $(MODUS_DIR), $(wildcard $(dir)/*.c))
-SOURCES += $(foreach dir, $(MODUS_UTL_DIR), $(wildcard $(dir)/*.c))
-# Only compile necessary perf_counter files, exclude coroutine support
-SOURCES += $(MODUS_THREEPART_PERF)/perf_counter.c
-SOURCES += main.c pc_uart.c pc_clock.c perfc_port_user.c
-
-OBJECTS := $(patsubst %.c,$(BUILD_DIR)/%.o,$(notdir $(SOURCES)))
-
-all: $(BUILD_DIR) $(TARGET)
-
-$(BUILD_DIR):
-	mkdir -p $(BUILD_DIR)
-
-$(TARGET): $(OBJECTS)
-	$(CC) $(CFLAGS) $(LDFLAGS) $^ -o $@
-
-$(BUILD_DIR)/%.o: %.c
-	$(CC) $(CFLAGS) $(DEFS) -c $< -o $@
-$(BUILD_DIR)/%.o: $(MODUS_DIR)/%.c
-	$(CC) $(CFLAGS) $(DEFS) -c $< -o $@
-$(BUILD_DIR)/%.o: $(MODUS_UTL_DIR)/%.c
-	$(CC) $(CFLAGS) $(DEFS) -c $< -o $@
-$(BUILD_DIR)/%.o: $(MODUS_THREEPART_PERF)/%.c
-	$(CC) $(CFLAGS) $(DEFS) -c $< -o $@
+test: all
+	$(PYTHON) tests/test_pty.py ./$(TARGET)
 
 clean:
-	rm -rf $(BUILD_DIR)
-
-printf_value:
-	@echo $(info HFILE files is '$(HFILE)')
+	$(RM) $(TARGET)
