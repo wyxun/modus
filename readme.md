@@ -2,7 +2,7 @@
 
 Modus 是面向单核裸机 MCU 的 C 框架。每个对象静态分配，启动时注册，随后由同一个前台循环轮询。中断可以投递事件，前台通过 Ring 传递完整消息。需要跨轮等待的驱动用 [MPT](src/mpt.h) 保存进度，时间由 [mtime](src/mtime.h) 提供。
 
-[架构设计](docs/v0.7/architecture.md) · [公开接口](docs/v0.7/interfaces.md) · [从 V0.6 迁移](docs/v0.7/migration.md) · [代码体积与实机验收](docs/v0.7/performance.md) · [分阶段计划](docs/superpowers/plans/2026-12-31-modus-v0.7.md)
+[架构设计](docs/v0.7/architecture.md) · [公开接口](docs/v0.7/interfaces.md) · [从 V0.6 迁移](docs/v0.7/migration.md) · [代码体积与实机验收](docs/v0.7/performance.md) · [分阶段计划](docs/superpowers/plans/2026-12-31-modus-v0.7.md) · [软件验收](docs/v0.7/verification.md)
 
 ## 先运行双实例示例
 
