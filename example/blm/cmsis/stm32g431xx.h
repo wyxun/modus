@@ -8,6 +8,9 @@
 #ifndef __STM32G431XX_H__
 #define __STM32G431XX_H__
 
+#define __NVIC_PRIO_BITS 4U
+typedef enum { SysTick_IRQn = -1 } IRQn_Type;
+
 #include "core_cm4.h"
 
 #ifdef __cplusplus

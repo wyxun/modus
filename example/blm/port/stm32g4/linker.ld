@@ -1,12 +1,10 @@
-/* BLM Bootloader Linker Script Template */
-/* Target: Cortex-M (generic) */
-/* Bootloader: 8KB at 0x08000000 */
+/* BLM bootloader profile for STM32G431xB. App begins at 0x08010800. */
 
 /* Memory layout */
 MEMORY
 {
-    FLASH (rx)      : ORIGIN = 0x08000000, LENGTH = 8K
-    SHARED (rw)     : ORIGIN = 0x08002000, LENGTH = 1K
+    FLASH (rx)      : ORIGIN = 0x08000000, LENGTH = 64K
+    /* 0x08010000..0x080107FF reserved, excluded from all sections. */
     RAM (xrw)       : ORIGIN = 0x20000000, LENGTH = 16K
 }
 
@@ -75,13 +73,8 @@ SECTIONS
         __exidx_end = .;
     } >FLASH
 
-    /* Shared info region (fixed address) */
-    .shared_info (NOLOAD) :
-    {
-        . = ALIGN(4);
-        *(.shared_info)
-        . = ALIGN(4);
-    } >SHARED
+    ASSERT(ORIGIN(FLASH) + LENGTH(FLASH) + 2K == 0x08010800,
+           "BLM application boundary changed")
 
     /* Initialized data - copied to RAM at startup */
     _sidata = LOADADDR(.data);
@@ -110,21 +103,13 @@ SECTIONS
     } >RAM
 
     /* Stack */
-    ._user_stack :
+    ._user_stack (NOLOAD) :
     {
         . = ALIGN(8);
         . = . + _Min_Stack_Size;
         . = ALIGN(8);
-        _estack = .;
     } >RAM
-
-    /* Discard unused */
-    /DISCARD/ :
-    {
-        libc.a ( * )
-        libm.a ( * )
-        libgcc.a ( * )
-    }
+    _estack = ORIGIN(RAM) + LENGTH(RAM);
 
     .ARM.attributes 0 : { *(.ARM.attributes) }
 }

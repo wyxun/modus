@@ -1,68 +1,46 @@
 /**
- * @file userconfig.h
- * @brief BLM Bootloader User Configuration
+ * @file    userconfig.h
+ * @brief   BLM memory profiles and transfer limits.
+ * @author  Codex
+ * @date    2026-12-31
  */
-#ifndef __USERCONFIG_H__
-#define __USERCONFIG_H__
+#ifndef BLM_USERCONFIG_H
+#define BLM_USERCONFIG_H
 
-/* System clock - set to 120MHz (8MHz HEXT * 15) */
-#define BLM_SYSCLK          120000000UL
+#if (defined(AT32F407xx) + defined(STM32G431xx)) != 1
+#error "Select exactly one BLM target profile"
+#endif
 
-#include "global_define.h"
+/* Board projects must opt in after validating the memory map and port. */
+#ifndef BLM_ENABLE_BOARD_UPDATE
+#define BLM_ENABLE_BOARD_UPDATE 0
+#endif
+#if BLM_ENABLE_BOARD_UPDATE != 0 && BLM_ENABLE_BOARD_UPDATE != 1
+#error "BLM_ENABLE_BOARD_UPDATE must be 0 or 1"
+#endif
 
-/* Module ID */
-#define BLM     ((MODUS_ID_CLASS<<8)+1)
-
-/* Flash Layout */
-#define BLM_BOOTLOADER_ADDR     0x08000000
-#define BLM_BOOTLOADER_SIZE     0x10000     // 64KB
-#define BLM_SHARED_INFO_ADDR    0x08010000
-#define BLM_SHARED_INFO_SIZE    0x0800      // 2KB
-#define BLM_APP_ADDR            0x08010800
+#define BLM_BOOTLOADER_ADDR  0x08000000UL
+#define BLM_BOOTLOADER_SIZE  0x00010000UL
+#define BLM_RESERVED_SIZE    0x00000800UL
+#define BLM_APP_ADDR         (BLM_BOOTLOADER_ADDR + BLM_BOOTLOADER_SIZE + \
+                              BLM_RESERVED_SIZE)
+#define BLM_RAM_START        0x20000000UL
 
 #if defined(AT32F407xx)
-#define BLM_APP_MAX_SIZE        0xEF800     // ~958KB (for 1MB flash)
-#else  /* STM32G431 default */
-#define BLM_APP_MAX_SIZE        0x2F800     // ~190KB (for 256KB flash)
+/* AT32F407VGT7. Only bank 1 is handled by this port. */
+#define BLM_SYSCLK           120000000UL
+#define BLM_APP_END          0x08080000UL
+#define BLM_RAM_END          0x20018000UL
+#else
+/* STM32G431xB. Use the first 16 KiB of SRAM only. */
+#define BLM_SYSCLK           16000000UL
+#define BLM_APP_END          0x08020000UL
+#define BLM_RAM_END          0x20004000UL
 #endif
 
-/* UART Configuration */
-#ifndef BLM_UART_BAUDRATE
-#define BLM_UART_BAUDRATE       115200
+#define BLM_APP_MAX_SIZE     (BLM_APP_END - BLM_APP_ADDR)
+#define BLM_UART_BAUDRATE    115200UL
+#define BLM_PACKET_TIMEOUT_MS 1000U
+#define BLM_MAX_RETRY        10U
+
 #endif
-/* Timing */
-#define BLM_WAIT_TIMEOUT_MS     5000        // Wait for connection
-#define BLM_PACKET_TIMEOUT_MS   1000        // Packet receive timeout
-#define BLM_MAX_RETRY           1000        // Max retry count (very long for debug)
-
-/* Version */
-#define BLM_VERSION_MAJOR       1
-#define BLM_VERSION_MINOR       0
-
-/* Protocol */
-#define BLM_PACKET_SIZE         128         // SOH packet size
-#define BLM_PACKET_1K_SIZE      1024        // STX packet size
-#define BLM_FRAME_SIZE          1029        // STX + SEQ + ~SEQ + DATA[1024] + CRC[2]
-
-/* Events */
-typedef enum {
-    Event_BlmReceiveData = Modus_Event00,
-    Event_BlmTimeout = Modus_Event01,
-    Event_BlmComplete = Modus_Event02,
-    Event_BlmError = Modus_Event03,
-} BLM_Event;
-
-#define MLOG_MASK_DEFAULT   (MLOG_MASK_E | MLOG_MASK_W | MLOG_MASK_I)
-
-/* GWaveform Configuration */
-#ifndef MWAVEFORM_ENABLE
-#   define MWAVEFORM_ENABLE             1
-#endif
-#define MWAVEFORM_MAX_CHANNELS          8
-#define MWAVEFORM_DECIMATION            1
-#define MWAVEFORM_RTT_BUFFER_SIZE       8192    /* High bandwidth for 1kHz */
-#define MWAVEFORM_FIFO_DEPTH            64      /* High jitter tolerance */
-
-
-
-#endif  // __USERCONFIG_H__

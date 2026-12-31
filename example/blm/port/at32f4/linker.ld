@@ -5,7 +5,7 @@
 MEMORY
 {
     FLASH (rx)      : ORIGIN = 0x08000000, LENGTH = 64K
-    SHARED (rw)     : ORIGIN = 0x08010000, LENGTH = 2K
+    /* 0x08010000..0x080107FF reserved, excluded from all sections. */
     RAM (xrw)       : ORIGIN = 0x20000000, LENGTH = 96K
 }
 
@@ -90,12 +90,8 @@ SECTIONS
         PROVIDE_HIDDEN (__fini_array_end = .);
     } >FLASH
 
-    .shared_info (NOLOAD) :
-    {
-        . = ALIGN(4);
-        *(.shared_info)
-        . = ALIGN(4);
-    } >SHARED
+    ASSERT(ORIGIN(FLASH) + LENGTH(FLASH) + 2K == 0x08010800,
+           "BLM application boundary changed")
 
     _sidata = LOADADDR(.data);
     .data :
@@ -129,13 +125,6 @@ SECTIONS
     } >RAM
 
     _estack = ORIGIN(RAM) + LENGTH(RAM);
-
-    /DISCARD/ :
-    {
-        libc.a ( * )
-        libm.a ( * )
-        libgcc.a ( * )
-    }
 
     .ARM.attributes 0 : { *(.ARM.attributes) }
 }

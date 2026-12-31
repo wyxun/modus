@@ -1,150 +1,44 @@
 /**
- * @file blm_port.h
- * @brief BLM Hardware Abstraction Layer Port Interface
- * 
- * This file defines all hardware-dependent interfaces that need to be 
- * implemented for different MCU platforms (STM32, AT32, etc.)
+ * @file    blm_port.h
+ * @brief   Board operations shared by the receiver and the host simulation.
+ * @author  Codex
+ * @date    2026-12-31
  */
-#ifndef __BLM_PORT_H__
-#define __BLM_PORT_H__
+#ifndef BLM_PORT_H
+#define BLM_PORT_H
 
-#include <stdint.h>
+#include "userconfig.h"
+#include "mdi/core/stream.h"
 
-/*============================================================================
- * UART Interface
- *===========================================================================*/
+/** @brief Test an entire nonempty span without overflowing addr + len. */
+static inline bool blm_port_InApp(uint32_t addr, uint32_t len)
+{
+    return (addr >= BLM_APP_ADDR) && (addr < BLM_APP_END) &&
+           (len > 0U) && (len <= (BLM_APP_END - addr));
+}
 
-/**
- * @brief Initialize UART for bootloader communication
- * @param wBaudrate Baud rate
- * @return 0 on success, negative error code on failure
- */
-int blm_port_UartInit(uint32_t wBaudrate);
-
-/**
- * @brief Send data via UART
- * @param pchData Pointer to data buffer
- * @param hwLen Data length
- * @return Number of bytes sent, negative on error
- */
-int blm_port_UartSend(const uint8_t *pchData, uint16_t hwLen);
-
-/**
- * @brief Receive data via UART with timeout
- * @param pchData Pointer to receive buffer
- * @param hwLen Expected length
- * @param wTimeoutMs Timeout in milliseconds
- * @return Number of bytes received, negative on error/timeout
- */
-int blm_port_UartRecv(uint8_t *pchData, uint16_t hwLen, uint32_t wTimeoutMs);
-
-/**
- * @brief Check if data available in UART RX buffer
- * @return Number of bytes available
- */
-int blm_port_UartAvailable(void);
-
-/**
- * @brief Flush UART buffers
- */
-void blm_port_UartFlush(void);
-
-/*============================================================================
- * Flash Interface
- *===========================================================================*/
-
-/**
- * @brief Initialize flash interface
- * @return 0 on success
- */
-int blm_port_FlashInit(void);
-
-/**
- * @brief Unlock flash for write/erase operations
- * @return 0 on success
- */
-int blm_port_FlashUnlock(void);
-
-/**
- * @brief Lock flash after write/erase operations
- * @return 0 on success
- */
-int blm_port_FlashLock(void);
-
-/**
- * @brief Erase flash region
- * @param wAddr Start address (must be page/sector aligned)
- * @param wSize Size to erase
- * @return 0 on success
- */
-int blm_port_FlashErase(uint32_t wAddr, uint32_t wSize);
-
-/**
- * @brief Write data to flash
- * @param wAddr Destination address
- * @param pchData Source data
- * @param wLen Data length
- * @return 0 on success
- */
-int blm_port_FlashWrite(uint32_t wAddr, const uint8_t *pchData, uint32_t wLen);
-
-/**
- * @brief Read data from flash
- * @param wAddr Source address
- * @param pchData Destination buffer
- * @param wLen Data length
- * @return 0 on success
- */
-int blm_port_FlashRead(uint32_t wAddr, uint8_t *pchData, uint32_t wLen);
-
-/**
- * @brief Get flash page/sector size
- * @param wAddr Address to query
- * @return Page/sector size in bytes
- */
-uint32_t blm_port_FlashGetPageSize(uint32_t wAddr);
-
-/*============================================================================
- * System Interface
- *===========================================================================*/
-
-/**
- * @brief System reset
- */
-void blm_port_SystemReset(void);
-
-/**
- * @brief Jump to application
- * @param wAppAddr Application start address
- */
-void blm_port_JumpToApp(uint32_t wAppAddr);
-
-/**
- * @brief Get system tick in milliseconds
- * @return Tick count
- */
-uint32_t blm_port_GetTickMs(void);
-
-/**
- * @brief Delay in milliseconds
- * @param wMs Delay time
- */
-void blm_port_DelayMs(uint32_t wMs);
-
-/**
- * @brief Check if upgrade button is pressed
- * @return 1 if pressed, 0 otherwise
- */
+int blm_port_Init(void);
+int blm_port_SystemClockConfig(void);
+int blm_port_UartInit(uint32_t baud);
 int blm_port_IsUpgradeButtonPressed(void);
+void blm_port_LedSet(int state);
 
-/*============================================================================
- * LED Interface (optional)
- *===========================================================================*/
+/* Reads never block. UART errors invalidate the current transfer. */
+mdi_status_t blm_port_UartSend(const uint8_t *data, uint32_t len,
+                               uint32_t *count);
+mdi_status_t blm_port_UartRecv(uint8_t *data, uint32_t len, uint32_t *count);
+uint32_t blm_port_UartAvailable(void);
+bool blm_port_UartBusy(void);
 
-/**
- * @brief Set LED state
- * @param nState 1 = ON, 0 = OFF
- */
-void blm_port_LedSet(int nState);
+/* Control operations return zero on success. Read/write return byte
+ * counts. Only aligned writes within the app partition are permitted. */
+int blm_port_FlashUnlock(void);
+int blm_port_FlashLock(void);
+int blm_port_FlashErase(uint32_t addr, uint32_t len);
+int blm_port_FlashWrite(uint32_t addr, const uint8_t *data, uint32_t len);
+int blm_port_FlashRead(uint32_t addr, uint8_t *data, uint32_t len);
 
-#endif  // __BLM_PORT_H__
+/* On hardware only failure can return. A simulator may record success. */
+int blm_port_JumpToApp(uint32_t addr);
+
+#endif

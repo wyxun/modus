@@ -1,15 +1,7 @@
 ---
-description: 仅编译 AT32F421 项目（无需硬件）
+description: 单独构建 BLM 示例
 ---
 
-// turbo-all
-
-# Debug 编译
-
-使用 `-O0` 优化级别（无优化）编译项目，方便查程序运行逻辑：
-
-```powershell
-.\make.bat clean; .\make.bat
-```
-
-检查 exit code 为 0 且 bin 大小正常即可。
+在仓库根目录运行 `make -C example/blm arm CHIP=at32f4` 或
+`make -C example/blm arm CHIP=stm32g4`。输出位于对应的
+`example/blm/build/<chip>/`。默认配置禁止 Flash 擦写和应用跳转。

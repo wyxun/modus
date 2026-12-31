@@ -1,459 +1,309 @@
 /**
- * @file blm.c
- * @brief BLM Bootloader Core Implementation
- * 
- * Uses PERFC_PT state machine following perf_counter pt_example.c conventions
+ * @file    blm.c
+ * @brief   One-shot Modus boot decision and Ymodem receive operation.
+ * @author  Codex
+ * @date    2026-12-31
  */
-
-/*============================ INCLUDES ======================================*/
 #include "blm.h"
-#include "blm_protocol.h"
-#include "../port/blm_port.h"
-#include "../cmsis/cmsis_compiler.h"
-#include "mblinfo.h"
-#include "cmsis/at32f407xx.h"
-#include "../port/mdi_hw.h"
-#include "mdebug/util_debug.h"
+#include "port/blm_port.h"
 #include <string.h>
 
-#if defined(__IS_COMPILER_ARM_COMPILER_5__)
-#   pragma diag_suppress 550, 546, 111
-#endif
-
-/*============================ MACROS ========================================*/
-#undef this
-#define this    (*ptThis)
-
-/*============================ GLOBAL VARIABLES ==============================*/
-extern uint32_t SystemCoreClock;
-static modus_base_t s_tBlmBase;
-static blm_protocol_cb_t s_tProtocol;
-
-/* Buffer for receive operations */
-static uint8_t s_achRecvData[YMODEM_DATA_SIZE];
-static uint16_t s_hwRecvLen;
-
-static modus_base_cfg_t s_tBlmBaseCfg = {
-    .wId = BLM,
-    .wParent = 0,
-    .FcnInterface = {
-        .Clock = blm_Clock,
-        .Run = blm_Run,
-    },
-};
-
-/*============================ IMPLEMENTATION ================================*/
-
-/**
- * @brief Check if should enter upgrade mode
- */
-static int blm_ShouldEnterUpgrade(blm_cb_t *ptThis)
+/** @brief Decode a little-endian word from an unaligned UART payload. */
+static uint32_t blm_Word(const uint8_t *data)
 {
-    /* Check upgrade button */
-    if (blm_port_IsUpgradeButtonPressed()) {
-        return 1;
-    }
-    
-    /* Check upgrade flag from shared info */
-    mblinfo_shared_t *ptShared = (mblinfo_shared_t *)(this.wSharedInfoAddr);
-    if (ptShared->wMagic == MBLINFO_MAGIC && ptShared->chUpgradeFlag != 0) {
-        /* Clear the flag */
-        ptShared->chUpgradeFlag = 0;
-        return 1;
-    }
-    
-    return 0;
+    return (uint32_t)data[0] | ((uint32_t)data[1] << 8) |
+           ((uint32_t)data[2] << 16) | ((uint32_t)data[3] << 24);
 }
 
 /**
- * @brief Check if valid application exists
+ * @brief Require an aligned RAM stack and a Thumb entry inside this image.
+ * @param data First eight bytes of the image.
+ * @param size Declared image length, or the slot limit on cold boot.
+ * @return True if two bytes of code fit at the reset vector.
  */
-static int blm_IsAppValid(blm_cb_t *ptThis)
+static bool blm_ValidVectors(const uint8_t *data, uint32_t size)
 {
-    /* Check if vector table looks valid */
-    uint32_t wStackPtr = *(volatile uint32_t *)(this.wAppAddr);
-    uint32_t wResetHandler = *(volatile uint32_t *)(this.wAppAddr + 4);
-    
-    /* Stack pointer should be in RAM range */
-    if ((wStackPtr & 0xFFF00000) != 0x20000000) {
-        return 0;
-    }
-    
-    /* Reset handler should be in flash range */
-    if ((wResetHandler & 0xFF000000) != 0x08000000) {
-        return 0;
-    }
-    
-    return 1;
+    uint32_t sp = blm_Word(data);
+    uint32_t reset = blm_Word(&data[4]);
+    uint32_t entry = reset & ~1U;
+    return size >= 10U && size <= BLM_APP_MAX_SIZE &&
+           sp > BLM_RAM_START && sp <= BLM_RAM_END && (sp & 7U) == 0U &&
+           (reset & 1U) != 0U && entry >= BLM_APP_ADDR + 8U &&
+           entry <= BLM_APP_ADDR + size - 2U;
 }
 
 /**
- * @brief Initialize bootloader task control block
+ * @brief Relock before returning, including after partial unlock failures.
+ * @param addr App start for erase or destination for programming.
+ * @param data NULL selects erase, otherwise at most one packet.
+ * @param len Bytes to erase or write.
+ * @return Zero only after the requested operation and checks succeed.
  */
-blm_cb_t *blm_task_init(blm_cb_t *ptThis)
+static int blm_Store(uint32_t addr, const uint8_t *data, uint32_t len)
 {
-    if (NULL == ptThis) {
-        return NULL;
+    uint8_t check[YMODEM_DATA_SIZE];
+    if (!blm_port_InApp(addr, len) ||
+        (data == NULL && addr != BLM_APP_ADDR) ||
+        (data != NULL && len > sizeof(check))) {
+        return MODUS_EINVAL;
     }
-    
-    this.chState = 0;
-    this.tMainState = BLM_STATE_IDLE;
-    this.chRetryCount = 0;
-    
-    blm_protocol_Init(&s_tProtocol, this.pchRxBuffer, this.hwRxBufferSize);
-    
-    return ptThis;
-}
 
-/**
- * @brief Main bootloader task using PERFC_PT state machine
- * 
- * Following perf_counter pt_example.c convention
- */
-fsm_rt_t blm_task(blm_cb_t *ptThis)
-{
-    fsm_rt_t tResult;
-
-PERFC_PT_BEGIN(this.chState)
-
-    do {
-        /* ============ STATE: IDLE ============ */
-        if (blm_ShouldEnterUpgrade(ptThis)) {
-            /* Enter upgrade mode */
-            MLOGF(I, "BLM Bootloader Started\r\n"
-                     "Clock: %u\r\n"
-                     "CRM CTRL: 0x%08X\r\n"
-                     "CRM CFG: 0x%08X\r\n",
-                     (unsigned)SystemCoreClock,
-                     (unsigned)CRM->CTRL,
-                     (unsigned)CRM->CFG);
-            
-            this.tMainState = BLM_STATE_WAIT_CONNECT;
-            this.wStartTime = blm_port_GetTickMs();
-            this.chRetryCount = 0;
-            label_start:
-            blm_protocol_Init(&s_tProtocol, this.pchRxBuffer, this.hwRxBufferSize);
-        } else if (blm_IsAppValid(ptThis)) {
-            /* Jump to application */
-            MLOG(I, "ValidApp Jump\r\n");
-            this.tMainState = BLM_STATE_JUMP_APP;
-            goto label_jump_app;
+    int rc = blm_port_FlashUnlock();
+    if (rc == 0) {
+        if (data == NULL) {
+            rc = blm_port_FlashErase(addr, len);
         } else {
-            /* No valid app, wait for upgrade */
-            MLOG(I, "NoApp Wait\r\n");
-            this.tMainState = BLM_STATE_WAIT_CONNECT;
-            this.wStartTime = blm_port_GetTickMs();
-            this.chRetryCount = 0;
-            blm_protocol_Init(&s_tProtocol, this.pchRxBuffer, this.hwRxBufferSize);
+            int n = blm_port_FlashWrite(addr, data, len);
+            rc = (n == (int)len) ? MODUS_SUCCESS : MODUS_EIO;
         }
-
-        /* ============ STATE: WAIT_CONNECT ============ */
-        this.chRetryCount = 0;
-        do {
-            /* Send 'C' to initiate connection */
-            blm_protocol_SendC();
-            
-            /* Wait for packet 0 (file info) with PT */
-        PERFC_PT_WAIT_UNTIL(
-            (tResult == fsm_rt_cpl),
-            tResult = blm_protocol_ReceivePacket(&s_tProtocol, s_achRecvData, &s_hwRecvLen);
-        )
-            
-            /* Check result */
-            if (s_tProtocol.tResult == PROTO_OK) {
-                /* Parse file info */
-                blm_protocol_ParseFileInfo(&s_tProtocol, s_achRecvData);
-                
-                if (s_tProtocol.wFileSize == 0) {
-                    /* Empty file - end session */
-                    blm_protocol_SendAck();
-                    this.tMainState = BLM_STATE_IDLE;
-                    break;
-                } else if (s_tProtocol.wFileSize > this.wAppMaxSize) {
-                    /* File too large */
-                    blm_protocol_SendCancel();
-                    this.tMainState = BLM_STATE_ERROR;
-                    goto label_error;
-                } else {
-                    /* Start receiving */
-                    MLOG(I, "A0\r\n");
-                    blm_protocol_SendAck();
-                    
-                    /* Erase app region */
-                    MLOG(W, "Er...\r\n");
-                    mdi_flash_Unlock(HW.ptAppFlash);
-                    mdi_flash_Erase(HW.ptAppFlash, this.wAppAddr, s_tProtocol.wFileSize);
-                    MLOG(I, "ED\r\n");
-                    
-                PERFC_PT_DELAY_MS(10);
-                    
-                    MLOG(I, "C1\r\n");
-                    blm_protocol_SendC();  /* Request first data packet */
-                    
-                    this.wReceivedSize = 0;
-                    this.wFileSize = s_tProtocol.wFileSize;
-                    this.tMainState = BLM_STATE_RECEIVING;
-                    s_tProtocol.chExpectedSeq = 1;
-                    break;  /* Exit WAIT_CONNECT loop */
-                }
-            } else if (s_tProtocol.tResult == PROTO_TIMEOUT) {
-                this.chRetryCount++;
-                MLOG(T, "C");
-                if (this.chRetryCount >= BLM_MAX_RETRY) {
-                    /* If no connection, stay in bootloader for debug */
-                    this.chRetryCount = 0; 
-                    MLOG(W, "Retry Wrap\r\n");
-                    goto label_start;
-                }
-            } else if (s_tProtocol.tResult == PROTO_CANCEL) {
-                MLOG(I, "Cancel\r\n");
-                this.tMainState = BLM_STATE_IDLE;
-                break;
-            } else {
-                blm_protocol_SendNak();
-                this.chRetryCount++;
-            PERFC_PT_DELAY_MS(100);
-            }
-        } while (this.tMainState == BLM_STATE_WAIT_CONNECT);
-        
-        /* Check if we should exit */
-        if (this.tMainState != BLM_STATE_RECEIVING) {
-            continue;
-        }
-
-        /* ============ STATE: RECEIVING ============ */
-        this.chRetryCount = 0;
-        do {
-            /* Receive packet with PT */
-        PERFC_PT_WAIT_UNTIL(
-            (tResult == fsm_rt_cpl),
-            tResult = blm_protocol_ReceivePacket(&s_tProtocol, s_achRecvData, &s_hwRecvLen);
-        )
-            
-            if (s_tProtocol.tResult == PROTO_OK) {
-                /* Write data to flash */
-                {
-                    uint32_t wWriteLen = s_hwRecvLen;
-                    if (this.wReceivedSize + wWriteLen > this.wFileSize) {
-                        wWriteLen = this.wFileSize - this.wReceivedSize;
-                    }
-                    if (wWriteLen > 0) {
-                        mdi_flash_Write(HW.ptAppFlash, this.wAppAddr + this.wReceivedSize, 
-                                            s_achRecvData, wWriteLen);
-                        this.wReceivedSize += wWriteLen;
-                    }
-                }
-                blm_protocol_SendAck();
-                this.chRetryCount = 0;
-            } else if (s_tProtocol.tResult == PROTO_EOT) {
-                /* First EOT - NAK it */
-                blm_protocol_SendNak();
-                
-                /* Wait for second EOT - MUST reset PT state for next call */
-                s_tProtocol.chState = 0; 
-                PERFC_PT_WAIT_UNTIL(
-                    (tResult == fsm_rt_cpl),
-                    tResult = blm_protocol_ReceivePacket(&s_tProtocol, s_achRecvData, &s_hwRecvLen);
-                )
-                
-                if (s_tProtocol.tResult == PROTO_EOT) {
-                    blm_protocol_SendAck();
-                    mdi_flash_Lock(HW.ptAppFlash);
-                    
-                    PERFC_PT_DELAY_MS(10);
-                    
-                    /* Send 'C' to request the EMPTY packet 0 that ends Ymodem */
-                    blm_protocol_SendC();
-                    
-                    s_tProtocol.chState = 0;
-                    s_tProtocol.chExpectedSeq = 0;
-                    PERFC_PT_WAIT_UNTIL(
-                        (tResult == fsm_rt_cpl),
-                        tResult = blm_protocol_ReceivePacket(&s_tProtocol, s_achRecvData, &s_hwRecvLen);
-                    )
-                    
-                    if (s_tProtocol.tResult == PROTO_OK) {
-                        blm_protocol_SendAck();
-                    }
-                    
-                    this.tMainState = BLM_STATE_VERIFY;
-                }
-            } else if (s_tProtocol.tResult == PROTO_CANCEL) {
-                mdi_flash_Lock(HW.ptAppFlash);
-                this.tMainState = BLM_STATE_IDLE;
-            } else {
-                /* TIMEOUT, CRC_ERROR, SEQ_ERROR */
-                if (s_tProtocol.chExpectedSeq == 1) {
-                    /* If error on first packet, retry 'C' to keep CRC mode */
-                    MLOG(E, "Err1->C\r\n");
-                    blm_protocol_SendC();
-                } else {
-                    blm_protocol_SendNak();
-                }
-                this.chRetryCount++;
-                if (this.chRetryCount >= BLM_MAX_RETRY) {
-                    blm_protocol_SendCancel();
-                    mdi_flash_Lock(HW.ptAppFlash);
-                    this.tMainState = BLM_STATE_ERROR;
-                }
-                PERFC_PT_DELAY_MS(50);
-            }
-        } while (this.tMainState == BLM_STATE_RECEIVING);
-
-        /* ============ STATE: VERIFY ============ */
-        if (this.tMainState == BLM_STATE_VERIFY) {
-            if (blm_IsAppValid(ptThis)) {
-                mblinfo_UpdateAppInfo(0, 1, 0, this.wReceivedSize, 0);
-                mblinfo_IncrementBootCount();
-                this.tMainState = BLM_STATE_COMPLETE;
-            } else {
-                this.tMainState = BLM_STATE_ERROR;
-                goto label_error;
-            }
-        }
-
-        /* ============ STATE: COMPLETE ============ */
-        if (this.tMainState == BLM_STATE_COMPLETE) {
-        PERFC_PT_DELAY_MS(100);
-            this.tMainState = BLM_STATE_JUMP_APP;
-        }
-
-label_jump_app:
-        /* ============ STATE: JUMP_APP ============ */
-        if (this.tMainState == BLM_STATE_JUMP_APP) {
-            MLOG(I, "JumpApp\r\n");
-            blm_JumpToApp(ptThis);
-            /* Should not return */
-        }
-
-label_error:
-        /* ============ STATE: ERROR ============ */
-        MLOG(E, "ERR Reset\r\n");
-        /* Stay in error, wait for reset */
-    PERFC_PT_DELAY_MS(1000);
-        
-    } while (1);
-
-PERFC_PT_END()
-
-    return fsm_rt_cpl;
-}
-
-/**
- * @brief Jump to application
- */
-int blm_JumpToApp(blm_cb_t *ptThis)
-{
-    if (!blm_IsAppValid(ptThis)) {
-        return -1;
     }
-    
-    /* Disable interrupts */
-    __disable_irq();
-    
-    /* Update boot status */
-    mblinfo_UpdateBootStatus(1);
-    
-    /* Jump to app */
-    blm_port_JumpToApp(this.wAppAddr);
-    
-    /* Should never reach here */
-    return 0;
-}
-
-/**
- * @brief Get current state
- */
-blm_state_t blm_GetState(blm_cb_t *ptThis)
-{
-    if (NULL == ptThis) {
-        return BLM_STATE_ERROR;
+    if (blm_port_FlashLock() != 0 || rc != 0) {
+        return MODUS_EIO;
     }
-    return this.tMainState;
-}
-
-/**
- * @brief Start upgrade manually
- */
-int blm_StartUpgrade(blm_cb_t *ptThis)
-{
-    if (NULL == ptThis) {
-        return -1;
+    if (data != NULL) {
+        int n = blm_port_FlashRead(addr, check, len);
+        if (n != (int)len || memcmp(check, data, len) != 0) {
+            return MODUS_EIO;
+        }
     }
-    
-    this.tMainState = BLM_STATE_WAIT_CONNECT;
-    this.wStartTime = blm_port_GetTickMs();
-    this.chRetryCount = 0;
-    this.chState = 0;  /* Reset PT state */
-    
-    blm_protocol_Init(&s_tProtocol, this.pchRxBuffer, this.hwRxBufferSize);
-    
-    return 0;
-}
-
-/**
- * @brief MODUS Run function - calls PT task
- */
-int blm_Run(uintptr_t wObjectAddr)
-{
-    blm_cb_t *ptThis = (blm_cb_t *)wObjectAddr;
-    
-    if (NULL == ptThis) {
-        return MODUS_EFAIL;
-    }
-    
-    blm_task(ptThis);
-    
-    return MODUS_SUCCESS;
-}
-
-
-
-/**
- * @brief MODUS Clock function
- */
-int blm_Clock(uintptr_t wObjectAddr)
-{
-    (void)wObjectAddr;
     return MODUS_SUCCESS;
 }
 
 /**
- * @brief Initialize bootloader (MODUS interface)
+ * @brief Program only actual file bytes, holding the vectors until commit.
+ * @param self Receiver owning the verified frame.
+ * @return Zero after readback, or a negative Modus error.
  */
-int blm_Init(uintptr_t wObjectAddr, uintptr_t wObjectCfgAddr)
+static int blm_WritePacket(blm_t *self)
 {
-    int wRet = MODUS_SUCCESS;
-    
-    blm_cb_t *ptThis = (blm_cb_t *)wObjectAddr;
-    blm_cfg_t *ptCfg = (blm_cfg_t *)wObjectCfgAddr;
-    
-    if (NULL == ptThis || NULL == ptCfg) {
-        return MODUS_EFAIL;
+    if (self->wReceived >= self->wFileSize) {
+        return MODUS_EINVAL;
     }
-    
-    /* Copy configuration */
-    this.wAppAddr = ptCfg->wAppAddr;
-    this.wAppMaxSize = ptCfg->wAppMaxSize;
-    this.wSharedInfoAddr = ptCfg->wSharedInfoAddr;
-    this.wTimeoutMs = ptCfg->wTimeoutMs;
-    this.pchRxBuffer = ptCfg->pchRxBuffer;
-    this.hwRxBufferSize = ptCfg->hwRxBufferSize;
-    
-    /* Initialize task */
-    blm_task_init(ptThis);
-    
-    /* Initialize UART */
-    blm_port_UartInit(BLM_UART_BAUDRATE);
-    
-    /* Update bootloader info in shared region */
-    mblinfo_UpdateBlInfo(BLM_VERSION_MAJOR, BLM_VERSION_MINOR, 0);
-    
-    /* Register with MODUS */
+    const uint8_t *data = &self->tRx.achFrame[3];
+    uint32_t len = self->wFileSize - self->wReceived;
+    if (len > YMODEM_DATA_SIZE) {
+        len = YMODEM_DATA_SIZE;
+    }
 
-    this.ptBase = &s_tBlmBase;
-    s_tBlmBaseCfg.wParent = wObjectAddr;
-    wRet = mbase_Init(this.ptBase, &s_tBlmBaseCfg);
-    
-    return wRet;
+    uint32_t skip = 0U;
+    if (self->wReceived == 0U) {
+        if (!blm_ValidVectors(data, self->wFileSize)) {
+            return MODUS_EINVAL;
+        }
+        skip = sizeof(self->achVectors);
+        memcpy(self->achVectors, data, skip);
+        int rc = blm_Store(BLM_APP_ADDR, NULL, self->wFileSize);
+        if (rc != MODUS_SUCCESS) {
+            return rc;
+        }
+    }
+
+    int rc = blm_Store(BLM_APP_ADDR + self->wReceived + skip,
+                       &data[skip], len - skip);
+    if (rc == MODUS_SUCCESS) {
+        self->wReceived += len;
+        self->tRx.chExpected = (uint8_t)(self->tRx.chExpected + 1U);
+    }
+    return rc;
+}
+
+/** @brief Acknowledge a transition and request the following block. */
+static int blm_AckAndRequest(void)
+{
+    int rc = blm_protocol_Send(YMODEM_ACK);
+    return (rc == MODUS_SUCCESS) ? blm_protocol_Send(YMODEM_C) : rc;
+}
+
+/**
+ * @brief Handle exactly one completed receive attempt.
+ * @param self Active object. No hardware lock is held across a suspension.
+ * @return Zero to continue or a negative terminal error.
+ */
+static int blm_Dispatch(blm_t *self)
+{
+    blm_result_t result = self->tRx.tResult;
+    const uint8_t *data = &self->tRx.achFrame[3];
+    if (result == PROTO_PREVIOUS) {
+        /* Sequence 0 can also be data after wrap. Compare all 128 bytes. */
+        if (self->tState == BLM_DATA &&
+            memcmp(self->achPrevious, data, YMODEM_DATA_SIZE) == 0) {
+            self->chRetry = 0U;
+            return (self->wReceived == 0U) ? blm_AckAndRequest()
+                                           : blm_protocol_Send(YMODEM_ACK);
+        }
+        result = PROTO_BAD_FRAME;
+    }
+    if (result == PROTO_CANCEL) {
+        return MODUS_ECANCELED;
+    }
+    if (result == PROTO_TIMEOUT || result == PROTO_BAD_FRAME) {
+        bool header = self->tState == BLM_HEADER;
+        if (header && result == PROTO_TIMEOUT && self->tRx.wCount == 0U) {
+            /* Without an app there is no deadline to leave the loader. */
+            return blm_protocol_Send(YMODEM_C);
+        }
+        ++self->chRetry;
+        if (self->chRetry >= BLM_MAX_RETRY) {
+            return MODUS_ETIMEDOUT;
+        }
+        bool request = (self->tState == BLM_TRAILER) ||
+                       (self->tState == BLM_DATA && self->wReceived == 0U);
+        bool idle = result == PROTO_TIMEOUT && self->tRx.wCount == 0U;
+        uint8_t reply = ((header && result == PROTO_TIMEOUT) ||
+                         (request && idle)) ? YMODEM_C : YMODEM_NAK;
+        return blm_protocol_Send(reply);
+    }
+
+    self->chRetry = 0U;
+    if (result == PROTO_EOT) {
+        if (self->tState == BLM_DATA && self->wReceived == self->wFileSize) {
+            self->tState = BLM_SECOND_EOT;
+            return blm_protocol_Send(YMODEM_NAK);
+        }
+        if (self->tState == BLM_SECOND_EOT || self->tState == BLM_TRAILER) {
+            self->tState = BLM_TRAILER;
+            self->tRx.chExpected = 0U;
+            return blm_AckAndRequest();
+        }
+        return MODUS_EINVAL;
+    }
+    if (result != PROTO_OK) {
+        return MODUS_EIO;
+    }
+
+    if (self->tState == BLM_HEADER) {
+        self->wFileSize = blm_protocol_FileSize(data);
+        if (self->wFileSize < 10U) {
+            return MODUS_EINVAL;
+        }
+        memcpy(self->achPrevious, data, YMODEM_DATA_SIZE);
+        self->tState = BLM_DATA;
+        self->tRx.chExpected = 1U;
+        return blm_AckAndRequest();
+    }
+    if (self->tState == BLM_DATA) {
+        int rc = blm_WritePacket(self);
+        if (rc != MODUS_SUCCESS) {
+            return rc;
+        }
+        memcpy(self->achPrevious, data, YMODEM_DATA_SIZE);
+        return blm_protocol_Send(YMODEM_ACK);
+    }
+    if (self->tState == BLM_TRAILER) {
+        for (uint32_t i = 0U; i < YMODEM_DATA_SIZE; ++i) {
+            if (data[i] != 0U) {
+                return MODUS_EINVAL;
+            }
+        }
+        int rc = blm_Store(BLM_APP_ADDR, self->achVectors,
+                           sizeof(self->achVectors));
+        if (rc != MODUS_SUCCESS) {
+            return rc;
+        }
+        self->tState = BLM_VERIFY;
+        return blm_protocol_Send(YMODEM_ACK);
+    }
+    return MODUS_EINVAL;
+}
+
+/**
+ * @brief Run a single boot attempt, leaving all waits to the foreground.
+ * @param self Receiver with persistent frame and timer state.
+ * @return MPT_PENDING, MPT_COMPLETE or a negative terminal error.
+ */
+MPT_TASK static mpt_result_t blm_Task(blm_t *self)
+{
+    MPT(&self->tPt, MPT_ACTION_RUN) {
+        if (!blm_port_IsUpgradeButtonPressed()) {
+            int n = blm_port_FlashRead(BLM_APP_ADDR, self->achVectors, 8U);
+            if (n != 8) {
+                MPT_FAIL(MODUS_EIO);
+            }
+            if (blm_ValidVectors(self->achVectors, BLM_APP_MAX_SIZE)) {
+                MPT_FINISH();
+            }
+        }
+        self->tState = BLM_HEADER;
+        MPT_TRY(blm_protocol_Send(YMODEM_C));
+        do {
+            blm_protocol_Begin(&self->tRx);
+            /* Bound each dispatch to one frame, even for repeated EOT. */
+            MPT_YIELD();
+            MPT_WAIT(blm_protocol_Poll(&self->tRx));
+            MPT_TRY(blm_Dispatch(self));
+        } while (self->tState != BLM_VERIFY);
+
+        MPT_DELAY(MTIME_MS(100U));
+        MPT_FINISH();
+    }
+}
+
+/** @brief Latch a terminal state so later polls cannot restart the task. */
+static int blm_Run(uintptr_t obj)
+{
+    blm_t *self = (blm_t *)obj;
+    if (self->tState == BLM_IDLE || self->tState == BLM_COMPLETE ||
+        self->tState == BLM_ERROR) {
+        return self->iError;
+    }
+    mpt_result_t rc = blm_Task(self);
+    if (rc == MPT_PENDING) {
+        return MODUS_SUCCESS;
+    }
+    if (rc == MPT_COMPLETE) {
+        uint8_t vectors[8] = {0U};
+        int n = blm_port_FlashRead(BLM_APP_ADDR, vectors, sizeof(vectors));
+        if (n == (int)sizeof(vectors) &&
+            memcmp(vectors, self->achVectors, sizeof(vectors)) == 0 &&
+            blm_port_JumpToApp(BLM_APP_ADDR) == 0) {
+            self->tState = BLM_COMPLETE;
+            return MODUS_SUCCESS;
+        }
+        rc = MODUS_EIO;
+    } else if (rc != MODUS_ECANCELED && self->tState != BLM_INSPECT) {
+        int first = blm_protocol_Send(YMODEM_CAN);
+        int second = blm_protocol_Send(YMODEM_CAN);
+        if (first != MODUS_SUCCESS || second != MODUS_SUCCESS) {
+            rc = MODUS_EIO;
+        }
+    } else {
+        /* No reply to peer cancellation or failed local boot inspection. */
+    }
+    self->iError = rc;
+    self->tState = BLM_ERROR;
+    return rc;
+}
+
+static const modus_interface_t s_ops = { .Run = blm_Run, .Clock = NULL };
+
+/** @brief Start once after registration. Terminal errors require reset. */
+int blm_Start(blm_t *self)
+{
+    if (self == NULL || self->tBase.wId != BLM_OBJECT_ID) {
+        return MODUS_EINVAL;
+    }
+    if (self->tState != BLM_IDLE) {
+        return MODUS_EBUSY;
+    }
+    self->tState = BLM_INSPECT;
+    return MODUS_SUCCESS;
+}
+
+/** @brief Register the statically bound UART and app slot with Modus. */
+int blm_Init(uintptr_t obj, uintptr_t config)
+{
+    blm_t *self = (blm_t *)obj;
+    const blm_cfg_t *cfg = (const blm_cfg_t *)config;
+    if (self == NULL || cfg == NULL || cfg->wId != BLM_OBJECT_ID) {
+        return MODUS_EINVAL;
+    }
+    int rc = mbase_CanRegister(&self->tBase, cfg->wId);
+    if (rc != MODUS_SUCCESS) {
+        return rc;
+    }
+    *self = (blm_t){0};
+    const modus_base_cfg_t base = {
+        .wId = cfg->wId, .wParent = obj, .ptInterface = &s_ops,
+    };
+    return mbase_Init(&self->tBase, &base);
 }

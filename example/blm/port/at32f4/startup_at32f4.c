@@ -33,7 +33,7 @@ void UsageFault_Handler(void)   __attribute__((weak, alias("Default_Handler")));
 void SVC_Handler(void)          __attribute__((weak, alias("Default_Handler")));
 void DebugMon_Handler(void)     __attribute__((weak, alias("Default_Handler")));
 void PendSV_Handler(void)       __attribute__((weak, alias("Default_Handler")));
-extern void SysTick_Handler(void);   /* Extern declaration to allow --wrap */
+extern void SysTick_Handler(void);
 
 /* AT32F407 Peripheral Interrupts */
 void WWDT_IRQHandler(void)             __attribute__((weak, alias("Default_Handler")));

@@ -5,12 +5,8 @@
 
 #include "../blm_port.h"
 #include "../../cmsis/at32f407xx.h"
-#include "../userconfig.h"
-#include <perf_counter.h>
-#include <string.h>
-#include "../mdi_hw.h"
-
-/*============================ MACROS ========================================*/
+#include "mtime.h"
+#include "utilities/mringbuf.h"
 
 /* USART selection - default USART1 (PA9-TX, PA10-RX) */
 #ifndef BLM_USART
@@ -33,7 +29,7 @@
 #define BLM_BTN_PIN         0
 #endif
 
-#define BLM_RX_BUF_SIZE         512  /* Reduced from 4096 for size optimization */
+#define BLM_RX_BUF_SIZE 512U
 
 #define CRM_CFG_PLLMULT_H   (1UL << 29)
 #define CRM_CFG_AHBPSC_Pos  4
@@ -43,14 +39,15 @@
 #define CRM_CFG_APB2PSC_Pos 11
 #define CRM_CFG_APB2PSC_Msk (0x07UL << CRM_CFG_APB2PSC_Pos)
 
-/*============================ IMPLEMENTATION ================================*/
+_Static_assert(BLM_APP_END <= 0x08080000UL, "bank 2 needs another port");
 
 uint32_t SystemCoreClock = BLM_SYSCLK;
-#include "utilities/mringbuf.h"
 static mringbuf_t s_tRxQueue;
-static uint8_t s_achRxBuf[512];  /* Reduced from 2048 for size optimization */
+static uint8_t s_achRxBuf[BLM_RX_BUF_SIZE];
+static volatile bool s_rxError;
 
-static void gpio_set_mode_cnf(GPIO_TypeDef *pGPIO, uint8_t chPin, uint8_t chModeCnf)
+static void gpio_set_mode_cnf(GPIO_TypeDef *pGPIO, uint8_t chPin,
+                              uint8_t chModeCnf)
 {
     if (chPin < 8) {
         uint32_t wPos = chPin * 4;
@@ -63,72 +60,61 @@ static void gpio_set_mode_cnf(GPIO_TypeDef *pGPIO, uint8_t chPin, uint8_t chMode
     }
 }
 
-uint32_t blm_port_GetTickMs(void)
+/** @brief Bound oscillator startup before a time source is available. */
+static bool clock_ready(const volatile uint32_t *reg,
+                        uint32_t mask, uint32_t expected)
 {
-    return (uint32_t)get_system_ms();
+    for (uint32_t i = 0U; i < 1000000U; ++i) {
+        if ((*reg & mask) == expected) {
+            return true;
+        }
+    }
+    return false;
 }
 
-void blm_port_DelayMs(uint32_t wMs)
+/** @brief Board profile assumes an 8 MHz external crystal. */
+int blm_port_SystemClockConfig(void)
 {
-    perfc_delay_ms(wMs);
-}
-
-void blm_port_SystemReset(void)
-{
-    SCB->AIRCR = SCB_AIRCR_VECTKEY | SCB_AIRCR_SYSRESETREQ;
-    while (1);
-}
-
-void blm_port_SystemClockConfig(void)
-{
-    /* Ensure HICK is on and switch to it first */
-
     CRM->CTRL |= CRM_CTRL_HICKEN;
-    while (!(CRM->CTRL & CRM_CTRL_HICKSTBL));
-    
-    /* Switch to HICK */
+    if (!clock_ready(&CRM->CTRL, CRM_CTRL_HICKSTBL, CRM_CTRL_HICKSTBL)) {
+        return -1;
+    }
     CRM->CFG &= ~0x03UL;
-    
-    /* Turn off PLL and HEXT to allow configuration */
+    if (!clock_ready(&CRM->CFG, 0x0CUL, 0U)) {
+        return -1;
+    }
     CRM->CTRL &= ~(CRM_CTRL_PLLEN | CRM_CTRL_HEXTEN);
-    
-    /* Enable HEXT (8MHz crystal) */
+    if (!clock_ready(&CRM->CTRL, CRM_CTRL_PLLSTBL, 0U)) {
+        return -1;
+    }
     CRM->CTRL |= CRM_CTRL_HEXTEN;
-    while (!(CRM->CTRL & CRM_CTRL_HEXTSTBL));
+    if (!clock_ready(&CRM->CTRL, CRM_CTRL_HEXTSTBL, CRM_CTRL_HEXTSTBL)) {
+        return -1;
+    }
 
-    /* Config Flash Latency = 3 for 120MHz */
-    FLASH_REG->PSR &= ~0x07UL;
-    FLASH_REG->PSR |= 0x03UL;
-
-    /* Config PLL: SOURCE=HEXT(8MHz), MULT=15 (8*15=120MHz) */
-    /* MULT[3:0] = (15-2) & 0xF = 13 (0x0D) */
-    /* MULT[4]   = 0 */
-    CRM->CFG &= ~((0x0FUL << 18) | (1UL << 17) | (1UL << 16) | CRM_CFG_PLLMULT_H);
-    CRM->CFG |= (1UL << 16);               /* Source = HEXT */
-    CRM->CFG |= (0x0DUL << 18);            /* MULT[3:0] = 0x0D */
-    /* CRM_CFG_PLLMULT_H is left 0 */
-    /* PLLHSCFG (bit 17) is left 0 (HEXT directly) */
-    
+    FLASH_REG->PSR = (FLASH_REG->PSR & ~0x07UL) | 0x03UL;
+    CRM->CFG &= ~((0x0FUL << 18) | (1UL << 17) | (1UL << 16) |
+                  CRM_CFG_PLLMULT_H | CRM_CFG_AHBPSC_Msk |
+                  CRM_CFG_APB1PSC_Msk | CRM_CFG_APB2PSC_Msk);
+    CRM->CFG |= (1UL << 16) | (0x0DUL << 18) |
+                (0x04UL << CRM_CFG_APB1PSC_Pos);
     CRM->CTRL |= CRM_CTRL_PLLEN;
-    while (!(CRM->CTRL & CRM_CTRL_PLLSTBL));
-    
-    /* Config APB1 = 60MHz, APB2 = 120MHz, AHB = 120MHz */
-    CRM->CFG &= ~(CRM_CFG_APB1PSC_Msk | CRM_CFG_APB2PSC_Msk);
-    CRM->CFG |= (0x04UL << CRM_CFG_APB1PSC_Pos); /* APB1 = DIV2 */
-
-    /* Select PLL as system clock */
-    CRM->CFG &= ~0x03UL;
-    CRM->CFG |= 0x02UL;
-    while ((CRM->CFG & 0x0CUL) != 0x08UL);
+    if (!clock_ready(&CRM->CTRL, CRM_CTRL_PLLSTBL, CRM_CTRL_PLLSTBL)) {
+        return -1;
+    }
+    CRM->CFG = (CRM->CFG & ~0x03UL) | 0x02UL;
+    return clock_ready(&CRM->CFG, 0x0CUL, 0x08UL) ? 0 : -1;
 }
 
+/** @brief Prepare the receive queue before enabling its only producer. */
 int blm_port_UartInit(uint32_t wBaudrate)
 {
-    blm_port_SystemClockConfig();
-    SystemCoreClock = BLM_SYSCLK;
-
-    mringbuf_Init(&s_tRxQueue, s_achRxBuf, sizeof(s_achRxBuf));
-
+    if (wBaudrate == 0U || wBaudrate > BLM_SYSCLK) {
+        return -1;
+    }
+    if (mringbuf_Init(&s_tRxQueue, s_achRxBuf, sizeof(s_achRxBuf)) != 0) {
+        return -1;
+    }
 
     CRM->APB2EN |= CRM_APB2EN_GPIOAEN | CRM_APB2EN_IOMUXEN;
     BLM_USART_RCC_EN();
@@ -143,267 +129,194 @@ int blm_port_UartInit(uint32_t wBaudrate)
     BLM_USART_GPIO->ODT |= (1UL << BLM_USART_RX_PIN);
 
     BLM_USART->CTRL1 = 0;
-    BLM_USART->BAUDR = (SystemCoreClock) / wBaudrate;
+    BLM_USART->BAUDR = SystemCoreClock / wBaudrate;
     BLM_USART->CTRL2 = USART_CTRL2_STOPBN_1; /* 1 Stop Bit */
     BLM_USART->CTRL3 = 0;
 
-    BLM_USART->CTRL1 = USART_CTRL1_UEN | USART_CTRL1_TEN | USART_CTRL1_REN | USART_CTRL1_RDBFIEN;
+    BLM_USART->CTRL1 = USART_CTRL1_UEN | USART_CTRL1_TEN |
+                       USART_CTRL1_REN | USART_CTRL1_RDBFIEN;
 
-    /* NVIC settings */
+    NVIC_SetPriority(USART1_IRQn, 1U);
     NVIC_EnableIRQ(USART1_IRQn);
-    NVIC_SetPriority(USART1_IRQn, 1);
-
-
     return 0;
 }
 
+/** @brief Read the UART register only in this ISR. */
 void USART1_IRQHandler(void)
 {
-    uint32_t wStatus = BLM_USART->STS;
-    if (wStatus & USART_STS_RDBF) {
-        uint8_t chByte = (uint8_t)BLM_USART->DT;
-        if (mringbuf_GetFree(&s_tRxQueue) > 0) {
-            mringbuf_Write(&s_tRxQueue, chByte);
+    uint32_t status = BLM_USART->STS;
+    uint32_t errors = USART_STS_ROERR | USART_STS_FERR | USART_STS_NERR;
+    if ((status & errors) != 0U) {
+        (void)BLM_USART->DT;
+        s_rxError = true;
+    } else if ((status & USART_STS_RDBF) != 0U) {
+        uint8_t byte = (uint8_t)BLM_USART->DT;
+        if (mringbuf_Write(&s_tRxQueue, byte) == 0U) {
+            s_rxError = true;
         }
-    }
-    if (wStatus & (USART_STS_ROERR | USART_STS_FERR | USART_STS_NERR)) {
-        volatile uint32_t tmpreg = BLM_USART->STS;
-        tmpreg = BLM_USART->DT;
-        (void)tmpreg;
+    } else {
+        /* No receive event. */
     }
 }
 
-int blm_port_UartSend(const uint8_t *pchData, uint16_t hwLen)
+/** @brief One-shot failure on overrun preserves the stream boundary. */
+mdi_status_t blm_port_UartRecv(uint8_t *data, uint32_t len, uint32_t *count)
 {
-    for (uint16_t i = 0; i < hwLen; i++) {
-        while (!(BLM_USART->STS & USART_STS_TDBE));
-        BLM_USART->DT = pchData[i];
+    if (count == NULL || (len > 0U && data == NULL)) {
+        return MDI_INVALID;
     }
-    while (!(BLM_USART->STS & USART_STS_TDC));
-    return hwLen;
+    *count = 0U;
+    if (len == 0U) {
+        return MDI_OK;
+    }
+    uint16_t used = mringbuf_GetUsed(&s_tRxQueue);
+    uint16_t n = (len < used) ? (uint16_t)len : used;
+    *count = mringbuf_ReadBulk(&s_tRxQueue, data, n);
+    return s_rxError ? MDI_OVERRUN : MDI_OK;
 }
 
-int blm_port_UartRecv(uint8_t *pchData, uint16_t hwLen, uint32_t wTimeoutMs)
+uint32_t blm_port_UartAvailable(void)
 {
-    int64_t lStart = get_system_ms();
-    uint16_t hwReceived = 0;
-
-    /* Force clear hardware status to recover from early errors */
-    if (BLM_USART->STS & (USART_STS_ROERR | USART_STS_FERR | USART_STS_NERR)) {
-        volatile uint32_t tmp = BLM_USART->STS;
-        tmp = BLM_USART->DT;
-        (void)tmp;
-    }
-    
-    while (hwReceived < hwLen) {
-        if ((get_system_ms() - lStart) >= (int64_t)wTimeoutMs) break;
-        
-        uint32_t wStatus = BLM_USART->STS;
-        if (wStatus & (USART_STS_ROERR | USART_STS_FERR | USART_STS_NERR)) {
-            volatile uint8_t ch = (uint8_t)BLM_USART->DT; (void)ch;
-        }
-
-        uint8_t chByte;
-        /* ISR Queue Read */
-        if (mringbuf_Read(&s_tRxQueue, &chByte) > 0) {
-            pchData[hwReceived++] = chByte;
-            lStart = get_system_ms();
-            continue;
-        }
-        
-        /* Polling Fallback: Check hardware directly in case ISR is not firing */
-        if (wStatus & USART_STS_RDBF) {
-            chByte = (uint8_t)BLM_USART->DT;
-            pchData[hwReceived++] = chByte;
-            lStart = get_system_ms();
-        }
-    }
-    return hwReceived;
+    return mringbuf_GetUsed(&s_tRxQueue);
 }
 
-int blm_port_UartAvailable(void) { return (mringbuf_GetUsed(&s_tRxQueue) > 0); }
-
-void blm_port_UartFlush(void)
+bool blm_port_UartBusy(void)
 {
-    __disable_irq();
-    s_tRxQueue.hwTail = s_tRxQueue.hwHead;
-    __enable_irq();
+    return (BLM_USART->STS & USART_STS_TDC) == 0U;
+}
+
+/** @brief Transmit short Ymodem controls with a bounded hardware wait. */
+mdi_status_t blm_port_UartSend(const uint8_t *data, uint32_t len,
+                               uint32_t *count)
+{
+    if (count == NULL || (len > 0U && data == NULL)) {
+        return MDI_INVALID;
+    }
+    *count = 0U;
+    uint32_t start = mtime_Now();
+    while (*count < len) {
+        if (mtime_IsExpired(start, MTIME_MS(10U))) {
+            return MDI_TIMEOUT;
+        }
+        if ((BLM_USART->STS & USART_STS_TDBE) != 0U) {
+            BLM_USART->DT = data[*count];
+            ++*count;
+        }
+    }
+    while (len > 0U && blm_port_UartBusy()) {
+        if (mtime_IsExpired(start, MTIME_MS(10U))) {
+            return MDI_TIMEOUT;
+        }
+    }
+    return MDI_OK;
 }
 
 int blm_port_IsUpgradeButtonPressed(void)
 {
     CRM->APB2EN |= CRM_APB2EN_GPIOAEN;
-    gpio_set_mode_cnf(BLM_BTN_GPIO, BLM_BTN_PIN, GPIO_MODE_INPUT | GPIO_CNF_PULL);
+    gpio_set_mode_cnf(BLM_BTN_GPIO, BLM_BTN_PIN,
+                      GPIO_MODE_INPUT | GPIO_CNF_PULL);
     BLM_BTN_GPIO->ODT |= (1UL << BLM_BTN_PIN);
     return (BLM_BTN_GPIO->IDT & (1UL << BLM_BTN_PIN)) == 0;
 }
 
-void blm_port_JumpToApp(uint32_t wAppAddr)
+#define FLASH_ERRORS (FLASH_STS_PRGMERR | FLASH_STS_EPPERR)
+
+/** @brief Poll only bank 1. Bank 2 has separate control registers. */
+static bool flash_ready(void)
 {
-    typedef void (*pFunction)(void);
-    uint32_t wStackPtr = *(volatile uint32_t *)wAppAddr;
-    uint32_t wResetHandler = *(volatile uint32_t *)(wAppAddr + 4);
-    __disable_irq();
-    SCB->VTOR = wAppAddr;
-    __set_MSP(wStackPtr);
-    ((pFunction)wResetHandler)();
+    uint32_t start = mtime_Now();
+    while ((FLASH_REG->STS & FLASH_STS_OBF) != 0U) {
+        if (mtime_IsExpired(start, MTIME_MS(1000U))) {
+            return false;
+        }
+    }
+    return true;
 }
 
-int blm_port_FlashInit(void) { FLASH_REG->STS = 0x34; return 0; }
-int blm_port_FlashUnlock(void) {
-    if (FLASH_REG->CTRL & FLASH_CTRL_OPLK) {
-        FLASH_REG->UNLOCK = FLASH_KEY1; FLASH_REG->UNLOCK = FLASH_KEY2;
+int blm_port_FlashUnlock(void)
+{
+    if (!BLM_ENABLE_BOARD_UPDATE || !flash_ready()) {
+        return -1;
     }
-    return (FLASH_REG->CTRL & FLASH_CTRL_OPLK) ? -1 : 0;
+    if ((FLASH_REG->CTRL & FLASH_CTRL_OPLK) != 0U) {
+        FLASH_REG->UNLOCK = FLASH_KEY1;
+        FLASH_REG->UNLOCK = FLASH_KEY2;
+    }
+    return (FLASH_REG->CTRL & FLASH_CTRL_OPLK) != 0U ? -1 : 0;
 }
-int blm_port_FlashLock(void) { FLASH_REG->CTRL |= FLASH_CTRL_OPLK; return 0; }
-int blm_port_FlashErase(uint32_t wAddr, uint32_t wLen) {
-    uint32_t wEnd = wAddr + wLen;
-    for (uint32_t wP = wAddr; wP < wEnd; wP += FLASH_PAGE_SIZE) {
-        while (FLASH_REG->STS & FLASH_STS_OBF);
+
+int blm_port_FlashLock(void)
+{
+    if (!BLM_ENABLE_BOARD_UPDATE) {
+        return -1;
+    }
+    FLASH_REG->CTRL |= FLASH_CTRL_OPLK;
+    return (FLASH_REG->CTRL & FLASH_CTRL_OPLK) != 0U ? 0 : -1;
+}
+
+/** @brief Erase complete pages only within the first bank's app area. */
+int blm_port_FlashErase(uint32_t addr, uint32_t len)
+{
+    if (!BLM_ENABLE_BOARD_UPDATE || !blm_port_InApp(addr, len) ||
+        addr % FLASH_PAGE_SIZE != 0U) {
+        return -1;
+    }
+    uint32_t end = addr + len;
+    for (uint32_t page = addr; page < end; page += FLASH_PAGE_SIZE) {
+        if (!flash_ready()) {
+            return -1;
+        }
+        FLASH_REG->STS = FLASH_ERRORS | FLASH_STS_ODF;
         FLASH_REG->CTRL |= FLASH_CTRL_SECERS;
-        FLASH_REG->ADDR = wP;
+        FLASH_REG->ADDR = page;
         FLASH_REG->CTRL |= FLASH_CTRL_ERSTR;
-        while (FLASH_REG->STS & FLASH_STS_OBF);
+        bool ready = flash_ready();
         FLASH_REG->CTRL &= ~FLASH_CTRL_SECERS;
+        if (!ready ||
+            (FLASH_REG->STS & (FLASH_ERRORS | FLASH_STS_ODF)) !=
+                FLASH_STS_ODF) {
+            return -1;
+        }
     }
     return 0;
 }
-int blm_port_FlashWrite(uint32_t wAddr, const uint8_t *pchData, uint32_t wLen) {
-    uint32_t wW = wAddr; uint32_t wI = 0;
-    while (wI < wLen) {
-        while (FLASH_REG->STS & FLASH_STS_OBF);
+
+/** @brief Pad an odd final byte with erased bits. */
+int blm_port_FlashWrite(uint32_t addr, const uint8_t *data, uint32_t len)
+{
+    if (!BLM_ENABLE_BOARD_UPDATE || data == NULL ||
+        !blm_port_InApp(addr, len) || (addr & 1U) != 0U) {
+        return -1;
+    }
+    for (uint32_t i = 0U; i < len; i += 2U) {
+        if (!flash_ready()) {
+            return -1;
+        }
+        uint32_t high = (i + 1U < len) ? data[i + 1U] : 0xFFU;
+        uint16_t half = (uint16_t)((high << 8) | data[i]);
+        FLASH_REG->STS = FLASH_ERRORS | FLASH_STS_ODF;
         FLASH_REG->CTRL |= FLASH_CTRL_FPRGM;
-        uint16_t hw = pchData[wI++];
-        if (wI < wLen) hw |= (uint16_t)pchData[wI++] << 8; else hw |= 0xFF00;
-        *(volatile uint16_t *)wW = hw;
-        while (FLASH_REG->STS & FLASH_STS_OBF);
+        *(volatile uint16_t *)(addr + i) = half;
+        bool ready = flash_ready();
         FLASH_REG->CTRL &= ~FLASH_CTRL_FPRGM;
-        wW += 2;
+        if (!ready ||
+            (FLASH_REG->STS & (FLASH_ERRORS | FLASH_STS_ODF)) !=
+                FLASH_STS_ODF) {
+            return -1;
+        }
     }
-    return wLen;
+    return (int)len;
 }
-int blm_port_FlashRead(uint32_t wAddr, uint8_t *pchData, uint32_t wLen) {
-    memcpy(pchData, (void*)wAddr, wLen); return wLen;
-}
-uint32_t blm_port_FlashGetPageSize(uint32_t wAddr) { return FLASH_PAGE_SIZE; }
-void blm_port_LedSet(int n) {
+
+void blm_port_LedSet(int state)
+{
     CRM->APB2EN |= CRM_APB2EN_GPIODEN;
-    gpio_set_mode_cnf(BLM_LED_GPIO, BLM_LED_PIN, GPIO_MODE_OUT_2M | GPIO_CNF_GP_PP);
-    if (n) BLM_LED_GPIO->SCR = (1UL << BLM_LED_PIN); else BLM_LED_GPIO->CLR = (1UL << BLM_LED_PIN);
+    gpio_set_mode_cnf(BLM_LED_GPIO, BLM_LED_PIN,
+                      GPIO_MODE_OUT_2M | GPIO_CNF_GP_PP);
+    if (state != 0) {
+        BLM_LED_GPIO->SCR = 1UL << BLM_LED_PIN;
+    } else {
+        BLM_LED_GPIO->CLR = 1UL << BLM_LED_PIN;
+    }
 }
-
-/*============================================================================
- * GDI 适配层
- *===========================================================================*/
-
-/* ---- GPIO (LED) ---- */
-
-static int32_t mdi_led_Set(void *pPriv, mdi_gpio_level_t eLevel)
-{
-    (void)pPriv;
-    blm_port_LedSet((int)eLevel);
-    return 0;
-}
-
-static int32_t mdi_led_Get(void *pPriv)
-{
-    (void)pPriv;
-    return (BLM_LED_GPIO->ODT & (1UL << BLM_LED_PIN)) ? MDI_GPIO_HIGH : MDI_GPIO_LOW;
-}
-
-static int32_t mdi_led_Toggle(void *pPriv)
-{
-    (void)pPriv;
-    BLM_LED_GPIO->ODT ^= (1UL << BLM_LED_PIN);
-    return 0;
-}
-
-static mdi_gpio_t s_tLedGpio = {
-    .pPriv    = NULL,
-    .fnSet    = mdi_led_Set,
-    .fnGet    = mdi_led_Get,
-    .fnToggle = mdi_led_Toggle,
-};
-
-/* ---- Stream (UART) ---- */
-
-static int32_t mdi_uart_Write(void *pPriv, const uint8_t *pchData, uint32_t wLen)
-{
-    (void)pPriv;
-    return (int32_t)blm_port_UartSend(pchData, (uint16_t)wLen);
-}
-
-/**
- * @brief GDI UART Read — 固定 3ms timeout
- *
- * 协议层通过 PERFC_PT_WAIT_UNTIL 外层循环处理宏观超时，
- * 此处只需短暂尝试读取即可。
- */
-static int32_t mdi_uart_Read(void *pPriv, uint8_t *pchBuf, uint32_t wLen)
-{
-    (void)pPriv;
-    return (int32_t)blm_port_UartRecv(pchBuf, (uint16_t)wLen, 3);
-}
-
-static int32_t mdi_uart_IsBusy(void *pPriv)
-{
-    (void)pPriv;
-    return (BLM_USART->STS & USART_STS_TDC) ? 0 : 1;
-}
-
-static mdi_stream_t s_tUartDebug = {
-    .pPriv    = NULL,
-    .fnWrite  = mdi_uart_Write,
-    .fnRead   = mdi_uart_Read,
-    .fnIsBusy = mdi_uart_IsBusy,
-};
-
-/* ---- Flash ---- */
-
-static int32_t mdi_flash_Erase_wrapper(void *pPriv, uint32_t wAddr, uint32_t wSize)
-{
-    (void)pPriv;
-    return (int32_t)blm_port_FlashErase(wAddr, wSize);
-}
-
-static int32_t mdi_flash_Write_wrapper(void *pPriv, uint32_t wAddr, const uint8_t *pchData, uint32_t wLen)
-{
-    (void)pPriv;
-    return (int32_t)blm_port_FlashWrite(wAddr, pchData, wLen);
-}
-
-static int32_t mdi_flash_Read_wrapper(void *pPriv, uint32_t wAddr, uint8_t *pchBuf, uint32_t wLen)
-{
-    (void)pPriv;
-    return (int32_t)blm_port_FlashRead(wAddr, pchBuf, wLen);
-}
-
-static int32_t mdi_flash_Unlock_wrapper(void *pPriv)
-{
-    (void)pPriv;
-    return (int32_t)blm_port_FlashUnlock();
-}
-
-static int32_t mdi_flash_Lock_wrapper(void *pPriv)
-{
-    (void)pPriv;
-    return (int32_t)blm_port_FlashLock();
-}
-
-static mdi_flash_t s_tFlashApp = {
-    .pPriv    = NULL,
-    .fnErase  = mdi_flash_Erase_wrapper,
-    .fnWrite  = mdi_flash_Write_wrapper,
-    .fnRead   = mdi_flash_Read_wrapper,
-    .fnUnlock = mdi_flash_Unlock_wrapper,
-    .fnLock   = mdi_flash_Lock_wrapper,
-};
-
-/* ---- 全局硬件资源池 ---- */
-
-const mdi_hardware_t HW = {
-    .ptLedStatus   = &s_tLedGpio,
-    .ptSerialDebug = &s_tUartDebug,
-    .ptAppFlash    = &s_tFlashApp,
-};

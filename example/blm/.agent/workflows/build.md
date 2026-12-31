@@ -1,18 +1,6 @@
 ---
-description: 编译并生成 Release 版本固件（-Oz 优化）
+description: 编译并检查两个 BLM Cortex-M4 构建配置
 ---
 
-// turbo-all
-
-# Release 编译
-
-使用 `-Oz` 优化级别编译项目：
-
-```powershell
-.\make.bat clean; .\make.bat BUILD=release
-```
-
-检查要点：
-- 确认 `OPT` 为 `-Oz`
-- 检查 `build/template.bin` 大小是否正常（~20KB）
-- 编译完成后生成的固件将位于 `build/` 目录下。
+在仓库根目录运行 `make -C example/blm arm-check`，核对两个目标的
+镜像体积、复位向量、SysTick 向量和初始化记录。仅执行编译和离线检查。

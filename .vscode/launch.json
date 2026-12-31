@@ -5,12 +5,13 @@
     "version": "0.2.0",
     "configurations": [
         {
-            "name": "Debug BLM (OpenOCD)",
+            "name": "BLM symbols (OpenOCD, no download)",
             "type": "cppdbg",
             "request": "launch",
-            "program": "${workspaceFolder}/example/blm/build/blm.elf",
+            "program": "${workspaceFolder}/example/blm/build/${input:blmChip}/blm.elf",
             "args": [],
-            "stopAtEntry": true,
+            "stopAtEntry": false,
+            "launchCompleteCommand": "None",
             "cwd": "${workspaceFolder}",
             "environment": [],
             "externalConsole": false,
@@ -26,18 +27,16 @@
                     "text": "target remote localhost:3333",
                     "description": "Connect to OpenOCD",
                     "ignoreFailures": false
-                },
-                {
-                    "text": "monitor reset halt",
-                    "description": "Reset and Halt",
-                    "ignoreFailures": false
-                },
-                {
-                    "text": "load",
-                    "description": "Load ELF",
-                    "ignoreFailures": false
                 }
             ]
+        }
+    ],
+    "inputs": [
+        {
+            "id": "blmChip",
+            "type": "pickString",
+            "description": "Select the BLM ELF already built for the attached target",
+            "options": ["at32f4", "stm32g4"]
         }
     ]
 }

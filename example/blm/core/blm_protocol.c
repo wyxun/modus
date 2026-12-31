@@ -1,261 +1,140 @@
 /**
- * @file blm_protocol.c
- * @brief Ymodem Protocol Implementation using PERFC_PT State Machine
- * 
- * Follows perf_counter pt_example.c conventions
+ * @file    blm_protocol.c
+ * @brief   Incrementally receive one Ymodem control or SOH frame.
+ * @author  Codex
+ * @date    2026-12-31
  */
-
-/*============================ INCLUDES ======================================*/
 #include "blm_protocol.h"
-#include "../port/blm_port.h"
-#include <string.h>
-#include "mdebug/util_debug.h"
-#include "../port/mdi_hw.h"
-
-#if defined(__IS_COMPILER_ARM_COMPILER_5__)
-#   pragma diag_suppress 550, 546, 111
-#endif
-
-/*============================ MACROS ========================================*/
-#undef this
-#define this    (*ptThis)
-
-/*============================ IMPLEMENTATION ================================*/
+#include "port/mdi_hw.h"
+#include "modus.h"
 
 /**
- * @brief Initialize protocol control block
+ * @brief Compute CRC-16/XMODEM with initial value zero.
+ * @param data Bytes to check.
+ * @param len Number of bytes.
+ * @return Frame CRC, transmitted high byte first.
  */
-blm_protocol_cb_t *blm_protocol_Init(blm_protocol_cb_t *ptThis, 
-                                      uint8_t *pchBuffer, 
-                                      uint16_t hwSize)
+uint16_t blm_protocol_Crc16(const uint8_t *data, uint32_t len)
 {
-    if (NULL == ptThis || NULL == pchBuffer) {
-        return NULL;
-    }
-    
-    memset(ptThis, 0, sizeof(this));
-    this.pchBuffer = pchBuffer;
-    this.hwBufferSize = hwSize;
-    this.chExpectedSeq = 0;
-    
-    return ptThis;
-}
-
-/**
- * @brief Send 'C' to request CRC mode
- */
-int blm_protocol_SendC(void)
-{
-    uint8_t chC = YMODEM_C;
-    return MDI_Write(HW.ptSerialDebug, &chC, 1);
-}
-
-/**
- * @brief Send ACK
- */
-int blm_protocol_SendAck(void)
-{
-    uint8_t chAck = YMODEM_ACK;
-    return MDI_Write(HW.ptSerialDebug, &chAck, 1);
-}
-
-/**
- * @brief Send NAK
- */
-int blm_protocol_SendNak(void)
-{
-    uint8_t chNak = YMODEM_NAK;
-    return MDI_Write(HW.ptSerialDebug, &chNak, 1);
-}
-
-/**
- * @brief Send CAN (cancel) - send twice
- */
-int blm_protocol_SendCancel(void)
-{
-    uint8_t achCan[2] = {YMODEM_CAN, YMODEM_CAN};
-    return MDI_Write(HW.ptSerialDebug, achCan, 2);
-}
-
-/**
- * @brief Calculate CRC16-CCITT
- */
-uint16_t blm_protocol_Crc16(const uint8_t *pchData, uint16_t hwLen)
-{
-    uint16_t hwCrc = 0;
-    
-    while (hwLen--) {
-        hwCrc ^= (uint16_t)(*pchData++) << 8;
-        for (uint8_t i = 0; i < 8; i++) {
-            if (hwCrc & 0x8000) {
-                hwCrc = (hwCrc << 1) ^ 0x1021;
-            } else {
-                hwCrc <<= 1;
-            }
+    uint32_t crc = 0U;
+    for (uint32_t i = 0U; i < len; ++i) {
+        crc ^= (uint32_t)data[i] << 8;
+        for (unsigned j = 0U; j < 8U; ++j) {
+            crc = (crc << 1) ^ ((crc & 0x8000U) ? 0x1021U : 0U);
         }
     }
-    
-    return hwCrc;
+    return (uint16_t)crc;
+}
+
+/** @brief Send one control byte. A short write is an I/O error. */
+int blm_protocol_Send(uint8_t byte)
+{
+    uint32_t count = 0U;
+    mdi_status_t status = MDI_STREAM_Write(blm_uart, &byte, 1U, &count);
+    return (status == MDI_OK && count == 1U) ? MODUS_SUCCESS : MODUS_EIO;
+}
+
+/** @brief Start the deadline for one frame, including a possible CAN pair. */
+void blm_protocol_Begin(blm_protocol_t *rx)
+{
+    rx->wStart = mtime_Now();
+    rx->wCount = 0U;
+    rx->tResult = PROTO_PENDING;
 }
 
 /**
- * @brief Receive and parse one packet using PERFC_PT state machine
- * 
- * Following perf_counter pt_example.c convention
+ * @brief Poll once without consuming any part of the next frame.
+ * @param rx Per-object partial frame, deadline and expected number.
+ * @return True once tResult describes the frame or failure.
  */
-fsm_rt_t blm_protocol_ReceivePacket(blm_protocol_cb_t *ptThis, 
-                                     uint8_t *pchData, 
-                                     uint16_t *phwLen)
+bool blm_protocol_Poll(blm_protocol_t *rx)
 {
-    int wRet;
-    
-    if (NULL == ptThis || NULL == pchData || NULL == phwLen) {
-        return fsm_rt_err;
+    uint8_t *frame = rx->achFrame;
+    if (mtime_IsExpired(rx->wStart, MTIME_MS(BLM_PACKET_TIMEOUT_MS))) {
+        rx->tResult = PROTO_TIMEOUT;
+        return true;
     }
 
-PERFC_PT_BEGIN(this.chState)
-
-    /* Reset state */
-    *phwLen = 0;
-    this.hwFrameIdx = 0;
-    this.tResult = PROTO_TIMEOUT;
-    this.lRecvStartMs = get_system_ms();
-    
-    /* Wait for packet header byte (with overall timeout) */
-PERFC_PT_WAIT_UNTIL(
-    (wRet > 0 || (get_system_ms() - this.lRecvStartMs) >= BLM_PACKET_TIMEOUT_MS),
-    wRet = MDI_Read(HW.ptSerialDebug, &this.achFrame[0], 1);
-)
-    
-    /* Check if timed out without data */
-    if (wRet <= 0) {
-        this.tResult = PROTO_TIMEOUT;
-        goto label_exit;
+    uint32_t target = 1U;
+    if (rx->wCount > 0U) {
+        target = (frame[0] == YMODEM_CAN) ? 2U : YMODEM_FRAME_SIZE;
+    }
+    uint32_t need = target - rx->wCount;
+    uint32_t count = 0U;
+    mdi_status_t rc = MDI_STREAM_Read(blm_uart, &frame[rx->wCount],
+                                      need, &count);
+    if (rc != MDI_OK || count > need) {
+        rx->tResult = PROTO_ERROR;
+        return true;
+    }
+    rx->wCount += count;
+    if (rx->wCount < target) {
+        return false;
     }
 
-    /* Check header byte */
-    if (this.achFrame[0] == YMODEM_SOH) {
-        /* SOH: 128 byte data, frame = SOH + SEQ + ~SEQ + DATA[128] + CRC[2] = 133 */
-
-        /* Incremental read for remaining bytes with PT loop */
-        this.lRecvStartMs = get_system_ms();
-        this.hwFrameIdx = 1;  /* Already have byte [0] */
-
-    PERFC_PT_WAIT_UNTIL(
-        (this.hwFrameIdx >= (YMODEM_FRAME_SIZE - 1)
-            || (get_system_ms() - this.lRecvStartMs) >= BLM_PACKET_TIMEOUT_MS),
-        wRet = MDI_Read(HW.ptSerialDebug,
-                        &this.achFrame[this.hwFrameIdx],
-                        YMODEM_FRAME_SIZE - 1 - this.hwFrameIdx);
-        if (wRet > 0) { this.hwFrameIdx += wRet; }
-    )
-        wRet = this.hwFrameIdx;
-
-        if (wRet < (YMODEM_FRAME_SIZE - 2)) {
-            /* Allow CRC (len-1) or Checksum (len-2) */
-            this.tResult = PROTO_TIMEOUT;
-            goto label_exit;
+    if (target == 1U) {
+        /* The body has its own deadline even when SOH arrived late. */
+        rx->wStart = mtime_Now();
+    }
+    if (frame[0] == YMODEM_EOT) {
+        rx->tResult = PROTO_EOT;
+    } else if (frame[0] == YMODEM_CAN) {
+        if (rx->wCount < 2U) {
+            return false;
         }
-    } else if (this.achFrame[0] == YMODEM_EOT) {
-        this.tResult = PROTO_EOT;
-        goto label_exit;
-    } else if (this.achFrame[0] == YMODEM_CAN) {
-        /* Check for second CAN */
-        PERFC_PT_WAIT_UNTIL(
-            (wRet != 0),
-            wRet = MDI_Read(HW.ptSerialDebug, &this.achFrame[1], 1);
-        )
-        if (wRet > 0 && this.achFrame[1] == YMODEM_CAN) {
-            this.tResult = PROTO_CANCEL;
-        } else {
-            this.tResult = PROTO_ERROR;
-        }
-        goto label_exit;
+        rx->tResult = (frame[1] == YMODEM_CAN) ? PROTO_CANCEL : PROTO_ERROR;
+    } else if (frame[0] != YMODEM_SOH) {
+        /* Reject unsupported formats before interpreting any payload. */
+        rx->tResult = PROTO_ERROR;
+    } else if (rx->wCount < YMODEM_FRAME_SIZE) {
+        return false;
     } else {
-        this.tResult = PROTO_ERROR;
-        goto label_exit;
-    }
-    
-    /* Verify sequence number */
-    {
-        uint8_t chSeq = this.achFrame[1];
-        uint8_t chSeqInv = this.achFrame[2];
-        
-        if (chSeq != this.chExpectedSeq || (uint8_t)(chSeq + chSeqInv) != 0xFF) {
-            this.tResult = PROTO_SEQ_ERROR;
-            goto label_exit;
+        uint32_t crc = ((uint32_t)frame[131] << 8) | frame[132];
+        if ((uint32_t)frame[1] + frame[2] != 0xFFU ||
+            blm_protocol_Crc16(&frame[3], YMODEM_DATA_SIZE) != crc) {
+            rx->tResult = PROTO_BAD_FRAME;
+        } else if (frame[1] == rx->chExpected) {
+            rx->tResult = PROTO_OK;
+        } else if (frame[1] == (uint8_t)(rx->chExpected - 1U)) {
+            rx->tResult = PROTO_PREVIOUS;
+        } else {
+            rx->tResult = PROTO_BAD_FRAME;
         }
     }
-    
-    /* Verify CRC */
-    {
-        uint16_t hwDataLen = 128;  /* Only SOH packets */
-        uint16_t hwCrcCalc = blm_protocol_Crc16(&this.achFrame[3], hwDataLen);
-        uint16_t hwCrcReceived = ((uint16_t)this.achFrame[hwDataLen + 3] << 8) | this.achFrame[hwDataLen + 4];
-
-        if (hwCrcCalc != hwCrcReceived) {
-            /* If CRC failed, try Checksum (for compatibility if wRet was len-2) */
-            uint8_t chSum = 0;
-            for (uint16_t i = 0; i < hwDataLen; i++) chSum += this.achFrame[3+i];
-            if (chSum != this.achFrame[hwDataLen + 3]) {
-                this.tResult = PROTO_CRC_ERROR;
-                goto label_exit;
-            }
-        }
-
-        /* Copy data and update sequence */
-        memcpy(pchData, &this.achFrame[3], hwDataLen);
-        *phwLen = hwDataLen;
-        this.chExpectedSeq++;
-        this.tResult = PROTO_OK;
-    }
-
-label_exit:
-
-    // Removed R: log
-
-PERFC_PT_END()
-
-    return fsm_rt_cpl;
+    return true;
 }
 
 /**
- * @brief Parse file info from packet 0
+ * @brief Parse filename NUL decimal-size inside one 128-byte header.
+ * @param data Header payload. Optional metadata follows a space.
+ * @return File size, or zero for empty, malformed or oversized input.
  */
-int blm_protocol_ParseFileInfo(blm_protocol_cb_t *ptThis, const uint8_t *pchData)
+uint32_t blm_protocol_FileSize(const uint8_t data[YMODEM_DATA_SIZE])
 {
-    if (NULL == ptThis || NULL == pchData) {
-        return -1;
+    uint32_t pos = 0U;
+    while (pos < YMODEM_DATA_SIZE && data[pos] != 0U) {
+        ++pos;
     }
-    
-    /* Packet 0 format: filename\0filesize\0 */
-    const char *pchFileName = (const char *)pchData;
-    
-    MLOGF(I, "FI%02X%02X\r\n", (unsigned)pchData[0], (unsigned)pchData[1]);
+    if (pos == 0U || pos >= YMODEM_DATA_SIZE - 1U) {
+        return 0U;
+    }
+    ++pos;
 
-    uint16_t hwNameLen = strlen(pchFileName);
-    
-    if (hwNameLen == 0) {
-        MLOG(I, "EN\r\n");
-        /* Empty filename - end of batch */
-        this.wFileSize = 0;
-        return 0;
+    uint32_t size = 0U;
+    while (pos < YMODEM_DATA_SIZE) {
+        uint8_t ch = data[pos];
+        if (ch == 0U || ch == (uint8_t)' ') {
+            return size;
+        }
+        if (ch < (uint8_t)'0' || ch > (uint8_t)'9') {
+            return 0U;
+        }
+        uint32_t digit = (uint32_t)ch - (uint32_t)'0';
+        if (size > (BLM_APP_MAX_SIZE - digit) / 10U) {
+            return 0U;
+        }
+        size = size * 10U + digit;
+        ++pos;
     }
-    
-    /* Copy filename */
-    if (hwNameLen < sizeof(this.achFileName)) {
-        memcpy(this.achFileName, pchFileName, hwNameLen + 1);
-    }
-    
-    /* Parse file size */
-    const char *pchSizeStr = pchFileName + hwNameLen + 1;
-    this.wFileSize = 0;
-    while (*pchSizeStr >= '0' && *pchSizeStr <= '9') {
-        this.wFileSize = this.wFileSize * 10 + (*pchSizeStr - '0');
-        pchSizeStr++;
-    }
-    
-    MLOGF(I, "SZ%d\r\n", (int)this.wFileSize);
-    
-    return 0;
+    return 0U;
 }
