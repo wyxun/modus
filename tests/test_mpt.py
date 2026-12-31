@@ -1,6 +1,7 @@
 """Run production MPT tests. Use --require-qemu for Cortex-M4 execution.
 
-Example: python tests/test_mpt.py --armclang C:/Keil/ARM/ARMCLANG/bin/armclang.exe --wsl Ubuntu --require-qemu
+With Keil's armclang on PATH and QEMU in Ubuntu, run
+python tests/test_mpt.py --armclang armclang --wsl Ubuntu --require-qemu
 """
 import argparse
 import os
@@ -62,9 +63,12 @@ def arm_runner(work, distro):
     if distro:
         # Keep WSL's working directory outside the temporary Windows tree.
         prefix = ["wsl.exe", "-d", distro, "--cd", "/tmp", "--exec"]
-        qemu = subprocess.check_output(
+        qemu = subprocess.run(
             [*prefix, "sh", "-c", "command -v qemu-arm-static || "
-             "command -v qemu-arm"], text=True).strip()
+             "command -v qemu-arm"], text=True, stdout=subprocess.PIPE)
+        if qemu.returncode:
+            raise SystemExit(f"Unable to find qemu-arm in WSL {distro}")
+        qemu = qemu.stdout.strip()
         root = PurePosixPath(subprocess.check_output(
             [*prefix, "wslpath", "-a", work], text=True).strip())
     else:
@@ -147,7 +151,8 @@ def architecture(compiler):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("gcc", nargs="?", default="gcc")
-    parser.add_argument("--require-qemu", action="store_true")
+    parser.add_argument("--require-qemu", action="store_true",
+                        help="fail if Cortex-M4 execution is unavailable")
     parser.add_argument("--armclang", metavar="PATH",
                         help="also build with armclang and armlink")
     parser.add_argument("--wsl", metavar="DISTRO",
@@ -157,6 +162,11 @@ def main():
     if not gcc:
         parser.error("Pass a host GCC path as the first argument")
     gcc = Path(gcc).resolve()
+    if args.armclang:
+        compiler = shutil.which(args.armclang)
+        if not compiler:
+            parser.error("--armclang needs a path to Arm Compiler 6")
+        args.armclang = Path(compiler).resolve()
     with tempfile.TemporaryDirectory(prefix="modus-mpt-") as directory:
         work = Path(directory)
         run = arm_runner(work, args.wsl)
