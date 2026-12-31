@@ -1,93 +1,109 @@
-# MODUS 实时波形采集 (mwaveform) 深度指南
+# Modus V0.7 波形采集（MWaveform）
 
-`mwaveform` 是 MODUS 里的实时波形采集模块。它负责把 MCU 里的控制变量、电流、角度、速度等数据，以二进制帧方式通过 SEGGER RTT 送到上位机 MStudio 绘制。
+在引入 [modus.mk](../../modus.mk) 前设置 `MWAVEFORM_ENABLE := 1`。波形可以独立于日志和 Shell 构建，默认使用 SEGGER RTT 的 1 号上行通道。关闭波形时用 `#if MWAVEFORM_ENABLE` 保护应用调用，Makefile 在该配置下省略波形源文件。
 
-当前实现支持：
+## 确定采样时钟
 
-- 连续实时流：例如 1 kHz、5 kHz、10 kHz。
-- 每通道/每变量独立刷新率：一个流里可以混合 10 kHz 和 1 kHz 变量。
-- 批量帧传输、CRC 校验、丢帧统计、RTT 拥塞统计。
+板级先配置时间源并检查 `mtime_Init(hz)` 的返回值。使用 SysTick 时，每次进入中断先调用一次 `mtime_OnSysTick()`，保留板级所需的服务，再按需调用 `modus_Clock()`。详见[时间端口与中断约束](../v0.7/architecture.md)。
 
----
+只选择一个 `mwaveform.Step()` 调用源。在启动采样中断前调用 `mwaveform.Init(NULL)` 配置默认协议和 RTT 缓冲。检查返回值，成功后注册通道、设定分频，再调用 `Start()`。`modus_Init` 不代替波形初始化。
 
-## 1. 数据链路
+- RTT 通道配置失败时，`Init` 返回 `MODUS_EIO`，模块保持停止状态。核对 `MWAVEFORM_RTT_CHANNEL` 小于 `SEGGER_RTT_MAX_NUM_UP_BUFFERS`。通道 0 预留给控制台。
+- 自定义协议需要提供 `pack_desc`，单点模式还需要 `pack_data`，缺失时返回 `MODUS_EINVAL`。打包器须遵守现有缓冲容量。传入的协议表和绑定变量必须在使用期间保持有效。
 
-```mermaid
-flowchart LR
-    A["ISR / 应用<br/>Push 或变量赋值"] --> B["mwaveform.Step()"]
-    B --> C["SPSC 批量样本环"]
-    C --> D["mwaveform.Poll()<br/>主循环打包发送"]
-    D --> E["SEGGER RTT Ch1"]
-    E --> F["OpenOCD 1ms 轮询"]
-    F --> G["MStudio TCP 9091"]
-    G --> H["波形绘制"]
-```
+| 调用源 | 配置 |
+| --- | --- |
+| 默认时钟 | 使用默认弱回调时，`modus_Clock()` 每轮调用一次 `Step()`。若板级每毫秒调用一次，默认每次采一帧样本。`MODUS_CLASS_CLOCK_ENABLE=0` 仍保留波形回调 |
+| 外部定时器或控制 ISR | `SetRate(0)` 关闭默认步进，在同一个生产者中更新变量并调用 `Step()`。用 `SetStreamRate(period_ns, target_hz)` 指定调用周期和目标流率 |
 
-MCU 侧分两个角色：
+`modus_Run()` 在前台调用 `mwaveform.Poll()`。脱离框架单独使用时，主循环需要持续调用 `Poll()`。单核上由一个中断生产样本、一个前台任务读取。先写入完整样本再发布写计数，RTT 接受完整帧后才释放槽位。此约定不覆盖多核或多线程并发。
 
-- Producer：高频 ISR 里更新变量或调用 `Push`，然后调用 `Step()`。
-- Consumer：主循环里的 `Poll()` 把样本环打包成 batch 帧，再通过 RTT 发送。
+`Stop()` 停止新采样，前台仍可通过 `Poll()` 发送未满一批的尾部数据。直接 `Start()` 会保留已入队的样本和序号，重置分频相位并重新请求描述及元数据。改变通道布局或采样周期前应先停采、排空旧队列，避免用新配置解释旧样本。重新 `Init` 会清空队列、通道和统计，应在生产者停用时执行。
 
-`modus_Run()` 会自动调用 `mwaveform.Poll()`。如果你没有用 `modus_Run()`，需要在主循环里手动调用。
+## 配置通道
 
----
+- `AddVariable` 绑定长期有效的地址。`MWAVEFORM_VAR_RAW` 读取 `int16_t` 原始值，`MWAVEFORM_VAR_FLOAT` 读取 `float` 并乘以比例系数。通道到期时由 Step 读取变量。
+- `AddChannel` 注册手动通道。`Push` 按比例缩放浮点值，`PushRaw` 接收已量化的 `int16_t`。两者暂存当前值，同一样本多次写入保留最新值。下次需要新样本时继续推送。
+- 名称最多保留 7 字节。检查注册结果，`0xFF` 表示失败，例如空名称指针、通道满或描述帧放不进 RTT 缓冲。浮点输入应为有限值，缩放后落在 `int16_t` 范围内，调用方负责限幅。
 
-## 2. 两种变量注册方式
-
-### 2.1 `AddVariable`：绑定变量地址
-
-推荐用于“变量一直在被业务代码更新”的情况。
+示例假设中断周期为 50 000 ns（20 kHz）。目标流率 10 kHz，慢通道目标 1 kHz。温度使用百分之一摄氏度作为原始单位。下面的返回值反映分频结果，实际传输能力需要在板上测量。
 
 ```c
-static volatile int16_t s_raw_iu;
-static volatile float   s_id;
+#include <stddef.h>
+#include "mdebug/mwaveform.h"
 
-uint8_t ch_iu = mwaveform.AddVariable(
-    "Iu", 1.0f, (void *)&s_raw_iu, MWAVEFORM_VAR_RAW);
+#if MWAVEFORM_ENABLE
+static int16_t s_hwCurrent;
+static uint8_t s_chTemp;
 
-uint8_t ch_id = mwaveform.AddVariable(
-    "Id", 1000.0f, (void *)&s_id, MWAVEFORM_VAR_FLOAT);
+int app_WaveInit(void)
+{
+    const int rc = mwaveform.Init(NULL);
+    if (rc != MODUS_SUCCESS) {
+        return rc;
+    }
+    const uint8_t current = mwaveform.AddVariable(
+        "Iu", 1.0f, &s_hwCurrent, MWAVEFORM_VAR_RAW);
+    s_chTemp = mwaveform.AddChannel("Temp", 100.0f);
+    if (current == 0xFFU || s_chTemp == 0xFFU) {
+        return MODUS_EINVAL;
+    }
+
+    mwaveform.SetRate(0U);
+    if (mwaveform.SetStreamRate(50000U, 10000U) != 10000U ||
+        mwaveform.SetChannelRate(s_chTemp, 1000U) != 1000U) {
+        return MODUS_EINVAL;
+    }
+    mwaveform.Start();
+    return MODUS_SUCCESS;
+}
+
+void app_Sample(int16_t current, int16_t temp_centi)
+{
+    s_hwCurrent = current;
+    mwaveform.PushRaw(s_chTemp, temp_centi);
+    mwaveform.Step();
+}
+#endif
 ```
 
-- `MWAVEFORM_VAR_RAW`：按 `int16_t` 读取地址。
-- `MWAVEFORM_VAR_FLOAT`：按 `float` 读取地址。
-- 绑定后不需要为这个变量单独调用 `Push`。
-- 当这个通道的分频到期时，`Step()` 内部会直接读取绑定地址。
+`app_WaveInit()` 成功后，每次控制 ISR 调用一次 `app_Sample`。`SetStreamRate` 和 `SetChannelRate` 均采用整数分频，分频因子最大为 255。`SetChannelRate(ch, 0)` 取消通道分频，手动通道仍需提供值。用 `SetRate(n)`（`n > 0`）或 `SetDecimation(n)` 单独调整分频时，记得用 `SetSamplePeriodNs` 同步实际上报的样本周期。
 
-### 2.2 `AddChannel` + `Push`：显式喂值
+## 缓冲与发送
 
-适合临时计算值、非变量类型、或者需要由应用决定何时采样的通道。
+默认批量模式下，Step 计算本次采样的通道掩码，向单生产者、单消费者样本环写入一条记录。样本环满时丢弃本次样本。队列达到实际批量上限时，前台 Poll 立即打包。首批不足上限时从空队列的 `Start()` 计时，之后从上次成功发送数据帧计时。刷新间隔设为 0 时，Poll 每轮都尝试发送现有样本。关闭批量模式后，Step 直接打包单点帧，Poll 从 FIFO 向 RTT 写入。
 
-```c
-uint8_t ch_temp = mwaveform.AddChannel("Temp", 100.0f);
+| 配置项 | 默认值 | 用途 |
+| --- | --- | --- |
+| `MWAVEFORM_MAX_CHANNELS` | 16 | 注册容量，范围为 1 到 16 |
+| `MWAVEFORM_RTT_BUFFER_SIZE` | 1024 | 波形专用 RTT 上行缓冲字节数 |
+| `MWAVEFORM_DECIMATION` | 1 | 初始流分频，范围为 1 到 255 |
+| `MWAVEFORM_BATCH_ENABLE` | 1 | 批量模式，设为 0 选择单点 FIFO |
+| `MWAVEFORM_BATCH_SIZE` | 64 | 批量刷新阈值与每帧最多样本数 |
+| `MWAVEFORM_BATCH_DEPTH` | 128 | 样本环深度，范围为 1 到 65535 |
+| `MWAVEFORM_BATCH_FLUSH_MS` | 10 | 未满一批时的刷新间隔，单位为毫秒 |
+| `MWAVEFORM_FIFO_DEPTH` | 16 | 单点模式的帧队列深度，范围为 1 到 65535 |
 
-/* ISR 或其他业务代码里 */
-mwaveform.Push(ch_temp, temperature);
-```
+[波形实现](../../src/mdebug/mwaveform.c) 使用 `mtime_NowMs()` 和无符号时间差处理刷新、描述帧、元数据及丢样统计。描述和元数据各自在成功发送约一秒后重发。写入失败时暂缓数据帧，下一次 Poll 优先重试失败的帧。即使微秒读数回绕，毫秒视图也能独立工作。若只收到整批数据，检查 `mtime_RawFrequency()` 是否非零、毫秒读数是否递增，以及前台是否持续 Poll。
 
-`Push` 只写当前值并置位通道掩码，真正的采样由 `Step()` 完成。
+### 默认协议
 
----
+| 帧头 | 内容 | 校验 |
+| --- | --- | --- |
+| `AA 55 FD` | 通道数、名称和比例 | 8 位异或 |
+| `AA 55 FE` | 协议版本、通道数、周期和批量环深度 | 8 位异或 |
+| `AA 55 FC` | 起始样本索引、样本数、周期和带通道掩码的样本 | CRC16 |
+| `AA 55 [seq]` | 单点帧，含通道掩码和相应样本。序号从 `00` 递增到 `FB` 后回到 `00` | 8 位异或 |
 
-## 3. 配置
+[默认打包器](../../src/mdebug/mwaveform_protocol.c) 的批量帧固定开销为 17 B。每个样本再加 `ceil(注册通道数 / 8)` 字节掩码和每个有效通道 2 B。RTT 环形缓冲始终要留 1 B 空位。设注册通道数为 `N`，缓冲总字节数为 `B`。
 
-### 3.1 常用配置宏
+- 描述帧需要 `5 + 12 × N` 字节。单点模式下至少分配 18 B，批量模式下至少分配 21 B。若要注册全部 16 个通道，缓冲至少需要 198 B。
+- 每帧可容纳的密集样本数为 `floor((B - 1 - 17) / (ceil(N / 8) + 2 × N))`。实际批量上限取该值、`MWAVEFORM_BATCH_SIZE` 与 `MWAVEFORM_BATCH_DEPTH` 三者的最小值。默认缓冲 1024 B、注册 16 个通道时，每帧最多装 29 个样本。模板配置 4096 B、10 通道、每批 64 个样本时，上限为 64。
+- 批量大小必须大于 0，按配置的最大通道数计算的完整批量帧长度不能超过 65535 B。超出协议数组或长度字段的配置会在编译期报错。
 
-| 宏 | 库默认 | 当前工程 | 说明 |
-| :--- | :--- | :--- | :--- |
-| `MWAVEFORM_ENABLE` | 0 | 1 | 编译开关 |
-| `MWAVEFORM_MAX_CHANNELS` | 16 | 9 | 最大通道数，影响 mask 宽度和 RAM |
-| `MWAVEFORM_RTT_BUFFER_SIZE` | 1024 | 4096 | waveform 专用 RTT 上行缓冲 |
-| `MWAVEFORM_BATCH_ENABLE` | 1 | 1 | 启用批量帧模式 |
-| `MWAVEFORM_BATCH_SIZE` | 64 | 64 | 每批最多样本数 |
-| `MWAVEFORM_BATCH_DEPTH` | 128 | 128 | 批量样本环深度 |
-| `MWAVEFORM_BATCH_FLUSH_MS` | 10 | 10 | 样本不足 64 时的超时刷新 |
+## 排查丢样与拥塞
 
-### 3.2 RTT 与 OpenOCD
-
-waveform 使用 RTT up buffer 1，shell/log 使用 buffer 0。
-
-当前工程启动 OpenOCD RTT 时使用：
+OpenOCD 已定位 RTT 控制块并启动 RTT 后，可将 0 号控制台和 1 号波形分别映射到本机端口。下列轮询间隔和端口仅供示例，MStudio 应使用相同的映射。
 
 ```text
 rtt polling_interval 1
@@ -95,174 +111,9 @@ rtt server start 9090 0
 rtt server start 9091 1
 ```
 
-- `9090`：MStudio shell 通道。
-- `9091`：MStudio waveform 通道。
-- 1ms 轮询是当前 10 kHz 连续流的基础配置。
+1. 无数据时，核对通道注册、`Start`、Step 调用源和 Poll 调用频率，再检查 RTT 通道和上位机连接。
+2. `GetDropCount()` 统计采样队列满导致的累计丢样，`GetLastIntervalDrops()` 返回最近一个统计周期内的丢样。采样中断独占累计值，前台至少间隔一秒取两次快照，用无符号差计算区间丢样数。增长时检查前台延迟和队列深度，再评估降低流率或通道刷新率。
+3. `GetRTTFullCount()` 统计 RTT 拥塞等发送受阻情况。数据帧写入不足时保留队列内容，供后续 Poll 重试。每次失败都会计数，请与实际丢样数分开查看。前台调用 `ClearDropCount()` 时更新统计基准，保留待发送数据。
+4. 同时记录目标板、配置、实测速率、采集时长、队列丢样、RTT 拥塞和主机端缺口或校验错误。仅靠其中一项不能判定完整链路是否无损。
 
-`MWAVEFORM_RTT_BUFFER_SIZE` 越大，MCU 在 OpenOCD 来不及读时的缓存能力越强，但会占用更多 RAM。
-
----
-
-## 4. 初始化与运行
-
-### 4.1 推荐初始化流程
-
-```c
-void app_waveform_init(void)
-{
-    mwaveform.Init(NULL);
-
-    uint8_t ch_iu = mwaveform.AddVariable(
-        "Iu", 1.0f, (void *)&s_raw_iu, MWAVEFORM_VAR_RAW);
-    uint8_t ch_id = mwaveform.AddVariable(
-        "Id", 1000.0f, (void *)&s_id, MWAVEFORM_VAR_FLOAT);
-
-    /* 外部驱动模式：由应用 ISR 自己调用 Step */
-    mwaveform.SetRate(0);
-
-    /* ISR 20kHz，目标连续流 10kHz */
-    mwaveform.SetStreamRate(50000, 10000);
-
-    /* Id 只按 1kHz 进入实时流 */
-    mwaveform.SetChannelRate(ch_id, 1000);
-
-    mwaveform.Start();
-}
-```
-
-### 4.2 高频 ISR
-
-```c
-void HighFrequencyISR(void)
-{
-    s_raw_iu = read_current_u();
-    s_id     = controller_id_output();
-
-    /* 根据流率和通道分频决定本次样本包含哪些通道 */
-    mwaveform.Step();
-
-}
-```
-
-### 4.3 主循环
-
-```c
-while (1) {
-    modus_Run(); /* 内部会调用 mwaveform.Poll() */
-}
-```
-
----
-
-## 5. 三种使用模式
-
-### 5.1 连续实时流
-
-适用场景：长时间观察 10 kHz 以内的变量。
-
-```c
-mwaveform.SetStreamRate(50000, 10000); /* 返回实际流率 */
-mwaveform.Start();
-```
-
-- 10 kHz：每 100us 一个样本。
-- 5 kHz：每 200us 一个样本。
-- 数据不是逐样本发送，而是攒成 64 个样本的 batch 帧发送。
-
-### 5.2 每变量独立刷新率
-
-适用场景：一个流里同时观察高频和低频变量。
-
-```c
-uint8_t ch_iq = mwaveform.AddVariable(
-    "Iq", 1000.0f, (void *)&s_iq, MWAVEFORM_VAR_FLOAT);
-uint8_t ch_speed = mwaveform.AddVariable(
-    "Speed", 1000.0f, (void *)&s_speed, MWAVEFORM_VAR_FLOAT);
-
-mwaveform.SetStreamRate(50000, 10000);
-
-mwaveform.SetChannelRate(ch_iq, 10000);   /* 每样本都有 */
-mwaveform.SetChannelRate(ch_speed, 1000); /* 每 10 样本一次 */
-```
-
-注意：
-
-- `SetChannelRate(ch, 0)` 表示每个 stream 样本都包含该通道。
-- 实际频率按 stream 率整数分频。10 kHz stream 下常见结果为 5k、3.333k、2.5k、2k、1k、500Hz 等。
-- 对于 `AddVariable`，只需要持续更新绑定地址，`Step()` 会在分频到期时读取。
-- 对于 `AddChannel + Push`，仍需要按业务节奏调用 `Push`。
-
----
-
-## 6. 内部机制
-
-### 6.1 `Step()`：采样入环
-
-`Step()` 负责：
-
-1. 按 `chDecimation` 决定本次是否产生 stream 样本。
-2. 按每个通道的 `SetChannelRate` 分频生成通道 mask。
-3. 读取 `AddVariable` 绑定的地址。
-4. 把当前样本复制到 SPSC 批量样本环。
-5. 如果样本环满，则 `DropCount++`。
-
-### 6.2 `Poll()`：打包发送
-
-`Poll()` 负责：
-
-1. 攒满 `MWAVEFORM_BATCH_SIZE` 或超时 `MWAVEFORM_BATCH_FLUSH_MS`。
-2. 把样本环中的连续样本打包成 `AA 55 FC` batch 帧。
-3. 调用 `SEGGER_RTT_Write()` 写入 RTT Ch1。
-4. 如果 RTT 空间不足，整帧保留并稍后重试，同时 `RTTFullCount++`。
-
-### 6.3 帧类型
-
-| 帧 | 用途 |
-| :--- | :--- |
-| `AA 55 FD` | 通道描述符 |
-| `AA 55 FE` | 采样周期元数据 |
-| `AA 55 FC` | 批量实时流帧 |
-| `AA 55 [seq]` | 旧单点帧，兼容保留 |
-
-batch 使用 CRC16；descriptor/meta 使用 CRC8。
-
----
-
----
-
-## 7. 当前实测结论
-
-当前工程在 4096 字节 RTT 缓冲 + OpenOCD 1ms 轮询下：
-
-- 10 kHz 连续流：MCU 侧可以做到 0 丢帧。
-- 60 秒监控中 host 侧约 1 次 CRC 错误，属于偶发 RTT 读取竞争，不是 MCU 丢帧。
-
----
-
-## 9. 常见问题
-
-### Q1. 为什么没有波形？
-
-确认：
-
-- 应用已调用 `mwaveform.Start()`，并且 ISR 正在执行 `Step()`。
-- MStudio Ch1 已连接。
-- ISR 正在调用 `Step()`。
-- 电机/被观察对象正在运行。
-- Dashboard `Actual` 不是 0。
-
-### Q2. 波形有断裂？
-
-先看 `mwaveform.GetDropCount()`、`mwaveform.GetRTTFullCount()` 和 MStudio `Gap`：
-
-- MCU drop 增加：说明样本环满，降低流率、通道数，或增大 RTT 缓冲。
-- MCU drop 为 0 但 Gap 增加：说明 RTT/host 读取链路有丢包或 CRC 错误。
-
-### Q3. 为什么 5 kHz 比 10 kHz 更稳？
-
-5 kHz 数据量只有 10 kHz 的一半，RTT 缓冲更容易被及时消费。
-
----
-
-> [!TIP]
-> 波形通道在初始化阶段注册并配置刷新率；运行阶段由应用调用 `Step()`，主循环调用 `Poll()`。
+仓库根目录运行 `python src/mdebug/tests/run_tests.py` 可用模拟 RTT 和可控时钟检查两种模式的初始化失败、拥塞重试、毫秒回绕、停止重启、区间丢样和 FIFO 保留序号。板级传输带宽和控制 ISR 最晚响应时间仍需单独测量。

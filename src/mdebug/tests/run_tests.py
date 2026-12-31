@@ -146,14 +146,25 @@ def main():
 
         check_trace(compiler, cxx, work)
         wave = work / "waveform.exe"
-        for batch in (0, 1):
-            run([compiler, "-std=c11", "-Wall", "-Wextra", "-Werror",
-                 "-DMWAVEFORM_ENABLE=1", f"-DMWAVEFORM_BATCH_ENABLE={batch}",
-                 f"-I{ROOT / 'src'}", HERE / "test_mwaveform_time.c",
-                 HERE.parent / "mwaveform.c",
+        # Cross 8-bit queue indices and limit one batch to five full samples.
+        for batch, options in (
+            (0, []), (1, []),
+            (0, ["FIFO_DEPTH=257"]),
+            (1, ["BATCH_DEPTH=257", "BATCH_SIZE=6", "MAX_CHANNELS=16",
+                 "RTT_BUFFER_SIZE=221"]),
+            (1, ["BATCH_DEPTH=1", "BATCH_SIZE=1", "BATCH_FLUSH_MS=0"]),
+        ):
+            run([compiler, *flags, "-DMWAVEFORM_ENABLE=1",
+                 f"-DMWAVEFORM_BATCH_ENABLE={batch}",
+                 *(f"-DMWAVEFORM_{item}" for item in options),
+                 HERE / "test_mwaveform_time.c", HERE.parent / "mwaveform.c",
                  HERE.parent / "mwaveform_protocol.c", "-o", wave])
             run([wave])
-        print("PASS waveform batch and FIFO timing across rollover")
+        for invalid in ("BATCH_DEPTH=0", "BATCH_SIZE=0", "RTT_BUFFER_SIZE=20"):
+            run([compiler, *flags, "-DMWAVEFORM_ENABLE=1",
+                 "-DMWAVEFORM_BATCH_ENABLE=1", f"-DMWAVEFORM_{invalid}",
+                 "-fsyntax-only", HERE.parent / "mwaveform.c"], False)
+        print("PASS waveform timing, backpressure and transport limits")
 
         for target, source, include in (
             ("--target=armv7em-none-eabi", "src/arch/cortex-m/mdebug_cm.c",
