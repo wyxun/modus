@@ -1,12 +1,13 @@
 /**
  * @file trace_fmt.c
  * @brief Lightweight number-to-string conversion for MCU trace output
- *        (no stdio dependency, pure integer arithmetic)
+ *        (no stdio dependency)
  *
  * Shell replies use the integer formatters on both MCU and PC builds.
  */
 
 #include "trace_fmt.h"
+#include <float.h>
 
 /* Float formatting is needed only by the non-printf trace path. */
 #ifndef TRACE_USE_LIBC_PRINTF
@@ -112,6 +113,18 @@ char *trace_fmt_float(double dfValue, char *pchBuf, uint8_t chDecimals)
 
     /* round: add 0.5 * 10^(-chDecimals) */
     dfValue += 0.5 / (double)wMul;
+
+    /* Only a non-negative magnitude fitting the signed decimal helper
+     * may reach the cast. A failed sensor can report NaN or infinity. */
+    if (!(dfValue < 2147483648.0)) {
+        const char *tag = (dfValue != dfValue) ? "nan" :
+                          (dfValue > DBL_MAX) ? "inf" : "ovf";
+        p[0] = tag[0];
+        p[1] = tag[1];
+        p[2] = tag[2];
+        p[3] = '\0';
+        return pchBuf;
+    }
 
     /* split integer and fractional parts */
     uint32_t wIntPart  = (uint32_t)dfValue;

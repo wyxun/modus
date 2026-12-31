@@ -1,92 +1,63 @@
-# MODUS 日志与 Trace 系统架构指南
+# Modus V0.7 日志与 Trace
 
-本文档面向开发者，深入解析 MODUS 框架中 `MLOG` 日志系统及其底层 `Trace` 模块的实现机制。
+在引入 [modus.mk](../../modus.mk) 前设置 `MODUS_USE_LOG := 1`。包含 `modus.h` 即可使用日志宏。只需日志时可保持 `MSHELL_ENABLE := 0`，构建仍会链接 Trace 和格式化器。V0.7 的 [Trace 接口](../../src/mdebug/trace.h) 使用普通 C 函数表，类型分派由 C11 `_Generic` 完成。
 
----
+## 选择调用方式
 
-## 1. 核心架构
-
-MODUS 的日志系统采用分层设计，从上到下分为：应用接口层、过滤控制层、多态转换层、以及硬件适配层。
-
-```mermaid
-graph TD
-    A[应用代码: MLOG/MLOGF] --> B[编译期过滤: MODUS_LOG_LEVEL]
-    B --> C[运行期过滤: g_chGLogMask]
-    C --> D[TRACE_TOSTR / util_debug_Printf]
-    D --> E[Trace 模块: _Generic 类型推导]
-    E --> F[底层 I/O: RTT / UART]
-```
-
----
-
-## 2. 双重过滤机制
-
-为了兼顾性能与灵活性，`MLOG` 采用了两级过滤：
-
-### 2.1 编译期裁剪
-通过 `MODUS_LOG_LEVEL` 宏控制。如果编译级别设为 `INFO`，那么所有 `DEBUG` 级别的日志代码在预处理阶段就会被剔除，完全不占据 Flash 空间，也无运行开销。
-
-### 2.2 运行期开关
-通过 `g_chGLogMask` 位掩码控制。
-- 每个级别对应一个 bit（E=bit0, W=bit1, I=bit2, D=bit3）。
-- 开发者可以通过 `mshell` 的 `log` 命令动态修改该掩码，在不重新烧录的情况下开关特定级别的输出。
-
----
-
-## 3. Trace 模块：C11 多态实现
-
-`Trace` 模块是 MODUS 处理复杂类型转换的核心。它利用 C11 的 `_Generic` 关键字实现了类似 C++ 函数重载的效果。
-
-### 3.1 自动类型推导
-在 `trace.h` 中，通过宏定义了类型映射：
 ```c
-#define __TRACE_TOSTRING_1(__OP1) \
-    _Generic((__OP1), \
-        const char *: TRACE.ToString.String, \
-        int32_t  : TRACE.ToString.Int32, \
-        float    : TRACE.ToString.Float, \
-        // ... 其他类型
-    )(__OP1)
+#include "modus.h"
+
+void app_Report(void)
+{
+#ifndef __NO_USE_LOG__
+    const uint16_t samples[] = {0x1234U, 0xABCDU};
+    MLOG(I, "ready\r\n");
+    MLOG(T, samples, 2U);
+    MLOGF(I, "ticks=%llu\r\n", (unsigned long long)mtime_RawNow());
+#endif
+}
 ```
-当你调用 `TRACE_TOSTR(123)` 时，预处理器会自动选择 `TRACE.ToString.Int32(123)` 进行处理。
 
-### 3.2 格式化器 (Formatters)
-`Trace` 内部并不直接调用 `sprintf`（为了减小代码体积），而是调用高度优化的轻量级格式化函数：
-- `trace_fmt_hex32`: 十六进制转换。
-- `trace_fmt_int32`: 十进制转换。
-- `trace_fmt_float`: 浮点数转换（支持精度控制，不依赖庞大的浮点库）。
+- `MLOG(level, value)` 输出等级前缀和一个值。`char *` 或 `const char *` 按 NUL 结尾的文本处理。8、16、32 位有符号整数按十进制输出，无符号整数按固定位数十六进制输出。还支持普通 `int`、`unsigned int`、`float` 和 `double`。标量和字符串不自动换行。
+- `MLOG(level, data, count)` 输出整数数组的十六进制内容并换行。`count` 是**元素个数**，类型为 `uint_fast16_t`。支持 8、16、32 位有符号和无符号整数的普通或只读指针。有符号元素按位显示。示例的数组占 4 B，传入的数量为 2。
+- `MLOGF(level, "格式", ...)` 用字符串字面量指定格式。输出 64 位整数时，按实际有符号性转成 `long long` 或 `unsigned long long`，配合 `%lld` 或 `%llu`。日志参数只用于观测，切勿把必须执行的状态更新写进参数。
+- 需要源码位置时，`MLOG_PRINTF(text)` 和 `GVAL_PRINTF(expr)` 以 I 级记录文本或 `int` 值。`GERR_PRINTF(code)` 以 E 级记录错误名和原始错误码，支持负的 Modus 错误码。见 [mlog.h](../../src/mlog.h)。
 
----
+[轻量格式化器](../../src/mdebug/util_debug.c) 支持 `%d`、`%i`、`%u`、`%x`、`%X`、`%p`、`%s`、`%c`、`%f` 和 `%%`。整数可加 `l` 或 `ll`，传入类型要与格式匹配，`%p` 传 `void *`。数字宽度与精度会跳过，避免使用 `%zu`、`%.*s` 等未支持的格式。`%f` 将参数降为单精度再输出。主机和 MCU 的小数位数、十六进制大小写和数组排版可能不同。MCU 定点格式化时非有限值显示 `nan` 或 `inf`，舍入后的整数幅值达到 2³¹ 时显示 `ovf`。负无穷和负溢出保留负号。不要使用假设浮点数始终有限的优化来验证这些诊断。
 
-## 4. 硬件适配 (Low-Level I/O)
+## 日志开关
 
-`Trace` 最终通过 `TRACE_MCU_WRITE_STRING` 宏将数据送出。在默认配置下：
-- 该映射通常指向 `SEGGER_RTT_WriteString(0, s)`。
-- **注意**：日志默认走 **RTT Channel 0**，这与波形数据（Channel 1）在物理通道上是隔离的，避免了高频波形干扰控制台阅读。
+[util_debug.h](../../src/mdebug/util_debug.h) 同时检查 `MODUS_LOG_LEVEL` 和 `g_chGLogMask`。开启日志时编译级别默认 `MODUS_LOG_LEVEL_INFO`，运行期掩码 `MLOG_MASK_DEFAULT` 默认 `0x1F`。
 
----
+| 日志标记 | 最低编译级别 | 运行期掩码位 |
+| --- | --- | --- |
+| `E` | `MODUS_LOG_LEVEL_ERROR`（1） | `MLOG_MASK_E`，bit 0 |
+| `W` | `MODUS_LOG_LEVEL_WARN`（2） | `MLOG_MASK_W`，bit 1 |
+| `I` | `MODUS_LOG_LEVEL_INFO`（3） | `MLOG_MASK_I`，bit 2 |
+| `D` | `MODUS_LOG_LEVEL_DEBUG`（4） | `MLOG_MASK_D`，bit 3 |
+| `T` | `MODUS_LOG_LEVEL_INFO`（3） | `MLOG_MASK_T`，bit 4 |
 
-## 5. 初始化真相：框架 vs 业务
+- `MODUS_USE_LOG := 0` 是 Makefile 默认值，会定义 `__NO_USE_LOG__`，使 `MLOG` 和 `MLOGF` 为空操作。
+- 开启日志后，可通过编译选项 `-DMODUS_LOG_LEVEL=MODUS_LOG_LEVEL_DEBUG` 开放 D 级。未通过级别或掩码检查时，`MLOG` 和 `MLOGF` 不求值消息参数。编译器仍会检查启用宏里的表达式类型。
+- 在 [Shell](mshell.md) 中输入 `log` 查看掩码，`log -I -T` 分别翻转 I 和 T 两位。改变掩码无法打开编译级别排除的输出。
+- `TRACE_TOSTR`、`LOG_OUT`、`TRACE.ToString` 和 `util_debug_Printf` 直接输出，绕过上述过滤。直接调用时须确保构建包含 Trace。C99 或 C++ 单独接入调试头文件时使用显式方法和 `MLOGF`，C11 调用方可用 `MLOG` 与泛型宏。
 
-在代码中你可能会看到两种初始化调用，它们的物理意义完全不同：
+## 输出后端
 
-### 5.1 TRACE.Init(NULL) —— 架构占位
-在 `main.c` 中调用的 `TRACE.Init(NULL)` 目前是 **Dummy 实现**。
-- **现状**：由于 I/O 路径（RTT）已在编译期静态驱动，`Init` 函数内部为空。
-- **目的**：符合 `i_trace_t` 接口规范，为未来动态切换 I/O 后端（如 UART）留出扩展槽位。
+`MODUS_HOST := 1` 将 Trace 输出到标准输出。裸机默认使用 RTT 0 号上行通道，波形默认使用 1 号。`TRACE.Init(NULL)` 保留初始化入口，当前不切换后端，也不会初始化波形采集。`mshell_SetIO` 只影响 Shell 的 I/O。
 
-### 5.2 业务模块 .Init() —— 功能必须
-与 `TRACE.Init` 不同，业务模块（如 `mwaveform.Init`）是**必须调用**的。
-- **逻辑**：RTT 默认仅开启 Channel 0。业务模块的 `Init` 负责申请 Channel 1 或更高索引，并配置独立的 RAM 缓冲区及阻塞模式。
-- **后果**：如果不调用业务模块的 `Init`，底层通道将无法建立。
+若要让 MCU 日志走板级串口，可在 `MODUS_CFG_USER_CONFIG_INCLUSION` 指定的头文件中提供写入函数声明和宏。必须让 [trace.c](../../src/mdebug/trace.c) 编译时看到配置，并在首次日志输出前准备好串口。
 
----
+```c
+#include <stdint.h>
 
-## 5. 开发者进阶：自定义格式化
+void board_WriteString(const char *text);
+void board_WriteBuffer(const char *data, uint_fast16_t size);
 
-开发者可以通过扩展 `Trace` 接口来支持自定义结构体的打印，只需在 `ToString` 结构体中增加成员函数，并更新 `_Generic` 映射表即可。
+#define TRACE_MCU_WRITE_STRING(s)    board_WriteString(s)
+#define TRACE_MCU_WRITE_BUFFER(p, n) board_WriteBuffer((p), (n))
+```
 
----
+`TRACE_MCU_WRITE_STRING` 接收 NUL 结尾的字符串。`TRACE_MCU_WRITE_BUFFER` 接收指定长度的文本片段，可用于 `TRACE.ToString.Buffer(data, size)`。仅自定义字符串回调时，片段按字符转发给它。异步传输要在回调返回前拷贝数据。
 
-> [!TIP]
-> **性能建议**：虽然 `MLOG` 很方便，但在极高频（如 10kHz 以上）的中断内，建议优先使用 `mwaveform` 进行数据监测，因为日志的字符串格式化开销仍远大于二进制波形传输。
+一次日志可能分多次写出。避免在高频 ISR、临界区和故障处理程序中格式化文本，可由前台读取状态快照，或按预算使用[波形采集](mwaveform.md)。运行 `python src/mdebug/tests/run_tests.py` 可核对过滤、类型分派和后端输出。
