@@ -7,6 +7,8 @@
 - [ ] 更新 Modus 到已告知的 `refactor` 提交。清理旧构建输出时只清当前新工作树生成的文件，保留用户的原工程。
 - [ ] 移除应用 Makefile、Keil 工程及包含目录中 `lib/perf_counter`、`lib/plooc`、`perfc_port.*`、`perfc_port_user.*` 和相关定义。检查自动生成的项目文件和调试配置。
 - [ ] 核心使用 `modus.mk`。保留 `init_infos` 起止符号及对齐。确认打开 LTO 和段回收后对象仍在，并检查实际调度次序。
+- [ ] 原先 `void modus_Init(...)` 的调用即使忽略新版返回值也能编译。升级时接收 `modus_result_t` 并检查首个启动错误。已经成功注册的对象仍可用，应用决定是否允许降级运行。不要再次调用 `modus_Init` 尝试补注册。
+- [ ] `MODUS_DECLARE_OBJECT` 已去掉函数指针强制转换。核对每个 `int type_Init(uintptr_t, uintptr_t)` 的声明和定义。跨文件引用自动生成的配置时改用 `extern const type_cfg_t tNameCfg;`。
 - [ ] 删除 `MBLINFO_ENABLE`、`MODUS_MBLINFO`、`MODUS_ID_BLM` 及 `MBLINFO_*` 专用定义。需要旧引导信息的产品先在 V0.6 保持原协议，再单独规划板级协议。不能把常量中的 1 KiB 直接计为可用空间。
 - [ ] `mcoroutine_Init/Run/Insert` 的旧弱实现已退役。迁移实际任务到拥有其上下文的 Class 或 Driver。帧率固定的硬件业务仍由 ISR 驱动。
 - [ ] 保留 C11 日志标量和缓冲区转换，带格式字符串的调用用 `MLOGF`。没有 Shell 的构建单独验证仅日志模式。不要再使用 PLOOC 接口声明宏。
@@ -38,11 +40,12 @@
 - [ ] 移除 `mbase_GetBaseList` 和可写链表操作，必要的只读诊断用 `mbase_First`。不再动态插拔，Stop/Reset 不清空 Base。
 - [ ] 原 `mbase_MessagePost/Pend` 使用借用的节点，改为 `mbase_MessagePostToRing/PendFromRing` 复制载荷。移除 `MODUS_MSG_*`、`message_t`、`message_item_t`。每条消息加 2 B 长度，整个 Ring 再留 1 B。满时由调用方处理退避或丢弃，不覆盖已入队数据。
 - [ ] `share_mem_t`、`mbase_ShareMemRead` 改成配置注入的强类型指针，显式指定所有者和生命周期。ISR 发送事件，消息只在前台处理。
+- [ ] UART 字节队列维持单写单读。检查是否有第二个日志写入者或诊断命令和应用同时消费同一字节流。混用 ISR 与前台时禁止直接操作 `mringbuf_t` 游标。
 - [ ] 普通 Driver 只保留使用的能力。Start 从头开始，Stop 推进取消直至终态，失败锁存。Reset 先确认安全输出，成功后清故障。Class 用公开操作和状态快照管理 Driver。
 
 ### 可选持久化
 
-- [ ] 旧 `mstorage_cfg_t` 重新编译。单实例可继续选择默认 ID，多实例指定唯一 ID、独立 RAM 和擦除范围。检查 Flash 五个回调、载荷与 CRC 预留、启动读取失败和重新上锁失败的处理。
+- [ ] 旧 `mstorage_cfg_t` 重新编译。单实例可继续选择默认 ID，多实例指定唯一 ID、独立 RAM 和擦除范围。同一控制器复用相同的 `mdi_flash_t` 地址。多个独立描述符共用硬件时，板级须自行保证统一的锁故障处理。检查 Flash 五个回调、载荷与 CRC 预留、启动读取失败和重新上锁失败的处理。
 - [ ] 载荷超过 62 B 时提供独立的 `pchReadBuffer` 并设置 `wReadBufferSize` 至少为载荷长度加 2。RAM 镜像也需预留 CRC。详见[持久化接口](interfaces.md#mstorageh)。
 - [ ] 定时保存由 V0.6 的 N+1 拍改成 N 拍。关闭逐 Class Clock 后要由业务显式保存。检查重置时不会再次触发自动写入。
 
@@ -58,6 +61,7 @@
 | 多分支手动回收 | 同步 `MPT_DEFER`、`MPT_ERRDEFER`，异步清理由 OP 自身处理 |
 
 - [ ] 旧 Driver 正值错误枚举不能直接强转。将错误映射成具体负数，只有进行中使用 `MPT_PENDING`。消息长度等正值先按各接口语义消费。
+- [ ] 跨模块先转换不同的错误码。`MDI_TIMEOUT` 和 `MODUS_EIO` 数值都是 `-5`，直接透传会丢失超时含义。Driver 应将超时转换为 `MODUS_ETIMEDOUT`，将无法继续的忙状态转换为 `MODUS_EBUSY`。只有能安全再次推进的操作才返回 `MPT_PENDING`。
 - [ ] 每个活动流程独占上下文。不要把跨挂起局部量、栈地址作为下一轮的输入。函数不能在多个翻译单元中复制。每个词法块一个清理宏，嵌套资源逆序清理。带 DEFER 或 ERRDEFER 的 switch 分支必须单独加花括号。
 - [ ] 双实例分别启动，取消 A 时保持 B 运行，再次启动 A 从头计时。覆盖正常、超时、取消挂起、取消失败、清理顺序、重复 ID、队满和跨圈。
 
